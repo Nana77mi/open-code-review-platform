@@ -1,0 +1,20 @@
+{
+  "name": "review-platform",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@10.33.2",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @review-platform/server --filter @review-platform/web dev",
+    "dev:server": "pnpm --filter @review-platform/server dev",
+    "dev:web": "pnpm --filter @review-platform/web dev",
+    "build": "pnpm --filter @review-platform/shared build && pnpm --filter @review-platform/server build && pnpm --filter @review-platform/web build",
+    "start": "pnpm --filter @review-platform/server start",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  }
+}

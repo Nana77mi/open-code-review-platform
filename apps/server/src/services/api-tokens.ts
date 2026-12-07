@@ -1,0 +1,73 @@
+import crypto from 'node:crypto';
+import type { UserRole } from '@review-platform/shared';
+import type { AppDb } from '../db/index.js';
+import type { AuthTokenPayload } from '../utils/jwt.js';
+
+export const API_TOKEN_PREFIX = 'crk_';
+
+export function hashApiToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+export function generateApiToken(): { rawToken: string; prefix: string; hash: string } {
+  const secretHex = crypto.randomBytes(24).toString('hex');
+  const rawToken = `${API_TOKEN_PREFIX}${secretHex}`;
+  return {
+    rawToken,
+    prefix: rawToken.slice(0, 12),
+    hash: hashApiToken(rawToken),
+  };
+}
+
+export function verifyPersonalApiToken(db: AppDb, rawToken: string): AuthTokenPayload | null {
+  if (!rawToken.startsWith(API_TOKEN_PREFIX) || rawToken.length < 24) {
+    return null;
+  }
+
+  const hash = hashApiToken(rawToken);
+  const row = db
+    .prepare(
+      `SELECT
+         t.id AS token_id,
+         t.expires_at,
+         u.id AS user_id,
+         u.username,
+         u.display_name,
+         u.role
+       FROM api_tokens t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.token_hash = ?`,
+    )
+    .get(hash) as
+    | {
+        token_id: string;
+        expires_at: string | null;
+        user_id: string;
+        username: string;
+        display_name: string;
+        role: UserRole;
+      }
+    | undefined;
+
+  if (!row) return null;
+
+  if (row.expires_at) {
+    const expMs = Date.parse(row.expires_at);
+    if (!Number.isNaN(expMs) && expMs < Date.now()) {
+      return null;
+    }
+  }
+
+  db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    row.token_id,
+  );
+
+  return {
+    sub: row.user_id,
+    username: row.username,
+    displayName: row.display_name,
+    role: row.role,
+    exp: row.expires_at ? Math.floor(Date.parse(row.expires_at) / 1000) : Math.floor(Date.now() / 1000) + 3600,
+  };
+}
