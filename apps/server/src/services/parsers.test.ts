@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import { detectRepoPlatform, parseShortStat, sanitizeGitUrl } from './git.js';
 import { normalizeOpenAiBaseUrl, resolveChatCompletionsUrl } from './llm.js';
 import { parseOcrOutputJson } from './ocr-runner.js';
+import { generateStrongPassword } from '../utils/crypto.js';
+
+test('generateStrongPassword enforces length and character classes', () => {
+  const p1 = generateStrongPassword(20);
+  const p2 = generateStrongPassword(20);
+  assert.equal(p1.length, 20);
+  assert.notEqual(p1, p2);
+  assert.match(p1, /[A-Z]/);
+  assert.match(p1, /[a-z]/);
+  assert.match(p1, /[0-9]/);
+  assert.match(p1, /[!@#$%^&*_\-+=]/);
+});
 
 test('git URL sanitization and platform detection', () => {
   assert.equal(

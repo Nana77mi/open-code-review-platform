@@ -20,7 +20,12 @@ docker compose logs -f
 
 启动完成后浏览器访问：`http://localhost:3000`
 - 默认管理员账号：`admin`
-- 默认密码：`admin123`（或你在 `.env` 中设置的 `ADMIN_PASSWORD`）
+- 初始密码：若未在 `.env` 中设置 `ADMIN_PASSWORD`，首次启动会自动生成 **20 位随机强密码**并打印到容器日志（同时暂存于容器 `/data/.initial-admin-password`，管理员修改密码后自动删除）：
+  ```bash
+  docker compose logs review-platform | grep -A 5 "\[INIT\]"
+  # 或直接查看暂存文件
+  docker exec review-platform cat /data/.initial-admin-password
+  ```
 
 ---
 

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { UserRole } from '@review-platform/shared';
@@ -126,6 +128,11 @@ export function registerAuthRoutes(app: FastifyInstance, db: AppDb, config: Serv
       new Date().toISOString(),
       req.authUser!.sub,
     );
+
+    if (req.authUser!.role === 'admin') {
+      const initFile = path.join(config.dataDir, '.initial-admin-password');
+      fs.rmSync(initFile, { force: true });
+    }
 
     return { ok: true };
   });

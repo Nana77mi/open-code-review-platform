@@ -91,7 +91,7 @@ export function loadConfig(): ServerConfig {
     jwtSecret: process.env.JWT_SECRET?.trim() || secrets.jwtSecret,
     encryptionKey: deriveEncryptionKey(process.env.ENCRYPTION_KEY, secrets.encryptionKeyHex),
     adminUsername: process.env.ADMIN_USERNAME?.trim() || 'admin',
-    adminPassword: process.env.ADMIN_PASSWORD?.trim() || 'admin123',
+    adminPassword: process.env.ADMIN_PASSWORD?.trim() || '',
     ocrBin: process.env.OCR_BIN?.trim() || 'ocr',
     opencodeBin: process.env.OPENCODE_BIN?.trim() || 'opencode',
     defaultLlmBaseUrl: process.env.DEFAULT_LLM_BASE_URL?.trim() || 'https://api.deepseek.com/v1',

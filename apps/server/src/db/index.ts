@@ -1,8 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { SystemSettingsPayload } from '@review-platform/shared';
 import type { ServerConfig } from '../config.js';
-import { encryptSecret, hashPassword } from '../utils/crypto.js';
+import { encryptSecret, generateStrongPassword, hashPassword } from '../utils/crypto.js';
 
 export type AppDb = DatabaseSync;
 
@@ -166,6 +168,9 @@ function seedInitialData(db: AppDb, config: ServerConfig): void {
 
   const existingUser = db.prepare('SELECT id FROM users LIMIT 1').get();
   if (!existingUser) {
+    const generated = !config.adminPassword;
+    const initialPassword = config.adminPassword || generateStrongPassword(20);
+
     db.prepare(
       `INSERT INTO users (id, username, display_name, password_hash, role, created_at, updated_at)
        VALUES (?, ?, ?, ?, 'admin', ?, ?)`,
@@ -173,10 +178,32 @@ function seedInitialData(db: AppDb, config: ServerConfig): void {
       crypto.randomUUID(),
       config.adminUsername,
       '系统管理员',
-      hashPassword(config.adminPassword),
+      hashPassword(initialPassword),
       now,
       now,
     );
+
+    if (generated) {
+      const secretFile = path.join(config.dataDir, '.initial-admin-password');
+      fs.writeFileSync(
+        secretFile,
+        `username: ${config.adminUsername}\npassword: ${initialPassword}\n`,
+        { mode: 0o600 },
+      );
+      console.log(
+        [
+          '',
+          '========================================================================',
+          '[INIT] 首次启动已自动生成随机强管理员密码（修改密码后将自动清除本地备份）：',
+          `  用户名: ${config.adminUsername}`,
+          `  密  码: ${initialPassword}`,
+          `  备  份: ${secretFile} (权限 0600)`,
+          '  请尽快登录后在右上角「修改密码」中更换。',
+          '========================================================================',
+          '',
+        ].join('\n'),
+      );
+    }
   }
 
   const existingSettings = db.prepare("SELECT key FROM app_settings WHERE key = 'system'").get();

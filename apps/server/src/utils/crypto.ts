@@ -48,6 +48,34 @@ export function maskSecret(secret: string): string {
   return `${secret.slice(0, 4)}****${secret.slice(-4)}`;
 }
 
+export function generateStrongPassword(length = 20): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*_-+=';
+  const all = upper + lower + digits + symbols;
+
+  const pick = (charset: string): string => {
+    const idx = crypto.randomInt(0, charset.length);
+    return charset[idx];
+  };
+
+  const targetLen = Math.max(16, length);
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < targetLen) {
+    chars.push(pick(all));
+  }
+
+  // Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
 export function scrubSecrets(input: string, secrets: string[]): string {
   let result = input;
   for (const s of secrets) {

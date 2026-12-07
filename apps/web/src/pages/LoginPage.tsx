@@ -88,7 +88,7 @@ export function LoginPage() {
           </button>
 
           <p className="text-center text-xs text-slate-400 pt-1">
-            首次部署默认管理员账号：admin / admin123（可通过环境变量修改）
+            首次启动未配置 ADMIN_PASSWORD 时将自动生成随机强密码并输出至容器日志
           </p>
         </form>
       </div>
