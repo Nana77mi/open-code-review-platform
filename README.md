@@ -122,6 +122,7 @@ server {
 所有数据库（SQLite WAL）、裸仓库缓存与加密密钥均保存在 `review_data` Docker 卷（容器内 `/data`）：
 
 ```bash
-# 备份 SQLite 数据库
-docker exec review-platform sh -c 'cp /data/review-platform.sqlite /data/backup-$(date +%F).sqlite'
+# 使用 SQLite VACUUM INTO 执行 WAL 安全的在线一致性备份
+docker exec review-platform node --no-warnings=ExperimentalWarning -e \
+  "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync('/data/review-platform.sqlite'); db.exec(\"VACUUM INTO '/data/backup-$(date +%F).sqlite'\"); db.close();"
 ```

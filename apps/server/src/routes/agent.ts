@@ -1,4 +1,4 @@
-import crypto from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -6,7 +6,6 @@ import {
   STATUS_LABELS,
   VERDICT_LABELS,
   buildReportFilename,
-  type EngineMode,
   type RepoPlatform,
   type TaskStatus,
   type Verdict,
@@ -15,7 +14,15 @@ import type { ServerConfig } from '../config.js';
 import type { AppDb } from '../db/index.js';
 import { eventBus, type RoundStatusEvent } from '../services/event-bus.js';
 import { listRemoteBranches, type GitRepoAuth } from '../services/git.js';
-import { getDecryptedSettings } from '../services/settings.js';
+import {
+  RUNNING_STATUS_SQL,
+  ReviewTaskError,
+  createNextReviewRound,
+  createReviewTasksBatch,
+  isTerminalStatus,
+  parseClampedInt,
+  safeParseJson,
+} from '../services/review-tasks.js';
 import type { ReviewWorkerPool } from '../services/worker.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { createAuthGuards } from './auth-middleware.js';
@@ -43,9 +50,12 @@ const AgentCreateReviewSchema = z
     baseCommitOverride: z.string().max(120).optional().default(''),
     idempotencyKey: z.string().min(4).max(128).optional(),
   })
-  .refine((d) => Boolean(d.sourceBranch?.trim() || (d.sourceBranches && d.sourceBranches.length > 0)), {
-    message: '请提供 sourceBranch 或 sourceBranches',
-  });
+  .refine(
+    (d) => Boolean(d.sourceBranch?.trim() || (d.sourceBranches && d.sourceBranches.length > 0)),
+    {
+      message: '请提供 sourceBranch 或 sourceBranches',
+    },
+  );
 
 const AgentNextRoundSchema = z.object({
   mrDescription: z.string().max(10_000).optional(),
@@ -61,24 +71,27 @@ function resolveRepo(db: AppDb, repoRef: string): RepoRecord | undefined {
     .get(trimmed, trimmed) as unknown as RepoRecord | undefined;
 }
 
-function isTerminalStatus(status: string): boolean {
-  return status === 'completed' || status === 'failed' || status === 'cancelled';
-}
-
-function safeParseJson<T>(raw: string, fallback: T): T {
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function waitForStatusChange(roundId: string, waitSeconds: number): Promise<void> {
+function waitForStatusChange(
+  roundId: string,
+  waitSeconds: number,
+  rawReq: IncomingMessage,
+): Promise<void> {
   const ms = Math.min(55_000, Math.max(0, Math.floor(waitSeconds * 1000)));
-  if (ms <= 0) return Promise.resolve();
+  if (ms <= 0 || rawReq.destroyed) {
+    return Promise.resolve();
+  }
 
   return new Promise((resolve) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      eventBus.off(`round:${roundId}:status`, onStatus);
+      rawReq.off('close', onDisconnect);
+    };
     const onStatus = (_ev: RoundStatusEvent) => {
+      cleanup();
+      resolve();
+    };
+    const onDisconnect = () => {
       cleanup();
       resolve();
     };
@@ -86,11 +99,8 @@ function waitForStatusChange(roundId: string, waitSeconds: number): Promise<void
       cleanup();
       resolve();
     }, ms);
-    const cleanup = () => {
-      clearTimeout(timer);
-      eventBus.off(`round:${roundId}:status`, onStatus);
-    };
     eventBus.on(`round:${roundId}:status`, onStatus);
+    rawReq.once('close', onDisconnect);
   });
 }
 
@@ -100,7 +110,7 @@ export function registerAgentRoutes(
   config: ServerConfig,
   worker: ReviewWorkerPool,
 ): void {
-  const { requireAuth } = createAuthGuards(config, db);
+  const { requireAuth } = createAuthGuards(config, db, { allowApiToken: true });
 
   // Self-describing API manifest for LLM agents
   app.get('/api/agent/v1/schema', async () => ({
@@ -267,123 +277,39 @@ export function registerAgentRoutes(
       return reply.code(404).send({ error: `未找到仓库: ${data.repo}` });
     }
 
-    // Optional idempotency deduplication scoped per user
-    const idempotencyHash = data.idempotencyKey
-      ? crypto
-          .createHash('sha256')
-          .update(`${req.authUser!.sub}:${data.idempotencyKey}`)
-          .digest('hex')
-      : null;
-
-    if (idempotencyHash) {
-      const existing = db
-        .prepare('SELECT response_json FROM agent_idempotency WHERE key_hash = ?')
-        .get(idempotencyHash) as { response_json: string } | undefined;
-      if (existing) {
-        return reply.code(200).send({
-          ...JSON.parse(existing.response_json),
-          deduplicated: true,
-        });
-      }
-    }
-
     const rawBranches = [
       ...(data.sourceBranch ? [data.sourceBranch] : []),
       ...(data.sourceBranches || []),
     ];
-    const uniqueBranches = [...new Set(rawBranches.map((b) => b.trim()).filter(Boolean))];
-    if (uniqueBranches.length === 0) {
-      return reply.code(400).send({ error: '请至少提供一个非空源分支' });
-    }
-
     const targetBranch = (data.targetBranch || repo.default_target_branch || 'main').trim();
-    const settings = getDecryptedSettings(db, config);
-    const engineMode: EngineMode = data.engineMode || settings.defaultEngineMode;
-    const now = new Date().toISOString();
-    const created: Array<{
-      taskId: string;
-      roundId: string;
-      roundNo: number;
-      repo: string;
-      sourceBranch: string;
-      targetBranch: string;
-      status: TaskStatus;
-      statusUrl: string;
-      markdownUrl: string;
-      webUrl: string;
-    }> = [];
 
-    db.exec('BEGIN IMMEDIATE');
     try {
-      const insertTask = db.prepare(
-        `INSERT INTO review_tasks (
-           id, repo_id, creator_id, source_branch, target_branch, mr_description,
-           engine_mode, base_commit_override, status, current_stage, latest_round_no,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 1, ?, ?)`,
-      );
-      const insertRound = db.prepare(
-        `INSERT INTO review_rounds (
-           id, task_id, round_no, status, current_stage, base_commit_override,
-           mr_description, engine_mode, created_at
-         ) VALUES (?, ?, 1, 'queued', 'queued', ?, ?, ?, ?)`,
-      );
+      const result = createReviewTasksBatch(db, config, {
+        repoId: repo.id,
+        repoName: repo.name,
+        creatorId: req.authUser!.sub,
+        sourceBranches: rawBranches,
+        targetBranch,
+        mrDescription: data.mrDescription,
+        engineMode: data.engineMode,
+        baseCommitOverride: data.baseCommitOverride,
+        idempotencyKey: data.idempotencyKey,
+      });
 
-      for (const sourceBranch of uniqueBranches) {
-        const taskId = crypto.randomUUID();
-        const roundId = crypto.randomUUID();
-        insertTask.run(
-          taskId,
-          repo.id,
-          req.authUser!.sub,
-          sourceBranch,
-          targetBranch,
-          data.mrDescription.trim(),
-          engineMode,
-          data.baseCommitOverride.trim(),
-          now,
-          now,
-        );
-        insertRound.run(
-          roundId,
-          taskId,
-          data.baseCommitOverride.trim(),
-          data.mrDescription.trim(),
-          engineMode,
-          now,
-        );
-        created.push({
-          taskId,
-          roundId,
-          roundNo: 1,
-          repo: repo.name,
-          sourceBranch,
-          targetBranch,
-          status: 'queued',
-          statusUrl: `/api/agent/v1/reviews/${taskId}`,
-          markdownUrl: `/api/agent/v1/reviews/${taskId}/markdown`,
-          webUrl: `/tasks/${taskId}`,
-        });
+      if (result.deduplicated) {
+        return reply.code(200).send(result);
       }
 
-      const responseBody = {
-        createdCount: created.length,
-        task: created.length === 1 ? created[0] : undefined,
-        tasks: created,
-      };
-
-      if (idempotencyHash) {
-        db.prepare(
-          `INSERT INTO agent_idempotency (key_hash, user_id, response_json, created_at)
-           VALUES (?, ?, ?, ?)`,
-        ).run(idempotencyHash, req.authUser!.sub, JSON.stringify(responseBody), now);
-      }
-
-      db.exec('COMMIT');
       worker.kick();
-      return reply.code(201).send(responseBody);
+      return reply.code(201).send({
+        createdCount: result.createdCount,
+        task: result.task,
+        tasks: result.tasks,
+      });
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (err instanceof ReviewTaskError) {
+        return reply.code(err.statusCode).send({ error: err.message });
+      }
       throw err;
     }
   });
@@ -398,7 +324,7 @@ export function registerAgentRoutes(
       limit?: string;
     };
 
-    const limit = Math.min(50, Math.max(1, Number(query.limit || 20)));
+    const limit = parseClampedInt(query.limit, 20, 1, 50);
     const conditions: string[] = [];
     const params: Array<string | number> = [];
 
@@ -412,9 +338,7 @@ export function registerAgentRoutes(
     }
     if (query.status && query.status !== 'all') {
       if (query.status === 'running') {
-        conditions.push(
-          "rt.status IN ('queued', 'preparing', 'extracting_context', 'ocr_running', 'verifying')",
-        );
+        conditions.push(`rt.status IN ${RUNNING_STATUS_SQL}`);
       } else {
         conditions.push('rt.status = ?');
         params.push(query.status);
@@ -499,7 +423,8 @@ export function registerAgentRoutes(
         .get(taskId) as Record<string, unknown> | undefined;
       if (!taskRow) return null;
 
-      const targetRoundNo = query.round ? Number(query.round) : Number(taskRow.latest_round_no);
+      const latestNo = Number(taskRow.latest_round_no || 1);
+      const targetRoundNo = parseClampedInt(query.round, latestNo, 1, 10_000);
       const roundRow = db
         .prepare('SELECT * FROM review_rounds WHERE task_id = ? AND round_no = ?')
         .get(taskId, targetRoundNo) as Record<string, unknown> | undefined;
@@ -512,9 +437,9 @@ export function registerAgentRoutes(
       return reply.code(404).send({ error: '审核任务或指定轮次不存在' });
     }
 
-    const waitSeconds = Math.min(55, Math.max(0, Number(query.waitSeconds || 0)));
+    const waitSeconds = parseClampedInt(query.waitSeconds, 0, 0, 55);
     if (waitSeconds > 0 && !isTerminalStatus(String(snap.roundRow.status))) {
-      await waitForStatusChange(String(snap.roundRow.id), waitSeconds);
+      await waitForStatusChange(String(snap.roundRow.id), waitSeconds, req.raw);
       snap = loadSnapshot() || snap;
     }
 
@@ -539,7 +464,7 @@ export function registerAgentRoutes(
     const includeFindings = query.includeFindings !== 'false';
     const includeFalsePositives = query.includeFalsePositives === 'true';
     const includeMarkdown = query.includeMarkdown === 'true';
-    const logLimit = Math.min(100, Math.max(0, Number(query.includeLogs ?? 15)));
+    const logLimit = parseClampedInt(query.includeLogs, 15, 0, 100);
 
     const recentLogs =
       logLimit > 0
@@ -641,7 +566,7 @@ export function registerAgentRoutes(
       return reply.code(404).send({ error: '审核任务不存在' });
     }
 
-    const roundNo = round ? Number(round) : taskRow.latest_round_no;
+    const roundNo = parseClampedInt(round, taskRow.latest_round_no, 1, 10_000);
     const roundRow = db
       .prepare('SELECT rendered_markdown, status FROM review_rounds WHERE task_id = ? AND round_no = ?')
       .get(taskId, roundNo) as { rendered_markdown: string; status: string } | undefined;
@@ -668,73 +593,30 @@ export function registerAgentRoutes(
       return reply.code(400).send({ error: parsed.error.issues[0]?.message || '参数无效' });
     }
 
-    const task = db
-      .prepare('SELECT * FROM review_tasks WHERE id = ?')
-      .get(taskId) as Record<string, unknown> | undefined;
-    if (!task) {
-      return reply.code(404).send({ error: '审核任务不存在' });
-    }
-
-    const runningRound = db
-      .prepare(
-        `SELECT id FROM review_rounds
-         WHERE task_id = ? AND status IN ('queued', 'preparing', 'extracting_context', 'ocr_running', 'verifying')`,
-      )
-      .get(taskId);
-    if (runningRound) {
-      return reply.code(409).send({ error: '该任务已有正在执行的轮次，请等待完成' });
-    }
-
-    const prevRoundNo = Number(task.latest_round_no || 0);
-    let baseCommitOverride = parsed.data.baseCommitOverride.trim();
-    if (!baseCommitOverride && parsed.data.incrementalFromPrevious && prevRoundNo > 0) {
-      const prev = db
-        .prepare('SELECT head_sha FROM review_rounds WHERE task_id = ? AND round_no = ?')
-        .get(taskId, prevRoundNo) as { head_sha?: string } | undefined;
-      if (prev?.head_sha) {
-        baseCommitOverride = prev.head_sha;
-      }
-    }
-
-    const nextRoundNo = prevRoundNo + 1;
-    const roundId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const mrDescription =
-      parsed.data.mrDescription !== undefined
-        ? parsed.data.mrDescription.trim()
-        : String(task.mr_description || '');
-    const engineMode = (parsed.data.engineMode || task.engine_mode) as EngineMode;
-
-    db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare(
-        `INSERT INTO review_rounds (
-           id, task_id, round_no, status, current_stage, base_commit_override,
-           mr_description, engine_mode, created_at
-         ) VALUES (?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`,
-      ).run(roundId, taskId, nextRoundNo, baseCommitOverride, mrDescription, engineMode, now);
+      const { roundId, roundNo, baseCommitOverride } = createNextReviewRound(db, {
+        taskId,
+        mrDescription: parsed.data.mrDescription,
+        engineMode: parsed.data.engineMode,
+        baseCommitOverride: parsed.data.baseCommitOverride,
+        incrementalFromPrevious: parsed.data.incrementalFromPrevious,
+      });
 
-      db.prepare(
-        `UPDATE review_tasks
-         SET latest_round_no = ?, status = 'queued', current_stage = 'queued',
-             mr_description = ?, engine_mode = ?, updated_at = ?
-         WHERE id = ?`,
-      ).run(nextRoundNo, mrDescription, engineMode, now, taskId);
-      db.exec('COMMIT');
+      worker.kick();
+      return reply.code(201).send({
+        taskId,
+        roundId,
+        roundNo,
+        baseCommitOverride: baseCommitOverride || null,
+        status: 'queued',
+        statusUrl: `/api/agent/v1/reviews/${taskId}?round=${roundNo}`,
+        markdownUrl: `/api/agent/v1/reviews/${taskId}/markdown?round=${roundNo}`,
+      });
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (err instanceof ReviewTaskError) {
+        return reply.code(err.statusCode).send({ error: err.message });
+      }
       throw err;
     }
-
-    worker.kick();
-    return reply.code(201).send({
-      taskId,
-      roundId,
-      roundNo: nextRoundNo,
-      baseCommitOverride: baseCommitOverride || null,
-      status: 'queued',
-      statusUrl: `/api/agent/v1/reviews/${taskId}?round=${nextRoundNo}`,
-      markdownUrl: `/api/agent/v1/reviews/${taskId}/markdown?round=${nextRoundNo}`,
-    });
   });
 }

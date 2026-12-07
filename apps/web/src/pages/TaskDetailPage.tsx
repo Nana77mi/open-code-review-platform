@@ -67,7 +67,16 @@ export function TaskDetailPage() {
   const [rerunIncremental, setRerunIncremental] = useState(false);
   const [rerunBaseCommit, setRerunBaseCommit] = useState('');
   const [rerunSubmitting, setRerunSubmitting] = useState(false);
+  const logsContainerRef = useRef<HTMLDivElement | null>(null);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
+
+  useEffect(() => {
+    setSelectedRoundNo(undefined);
+    setSeverityFilter('all');
+    setLiveLogs([]);
+    shouldAutoScrollRef.current = true;
+  }, [id]);
 
   const loadDetail = useCallback(
     async (roundNo?: number, silent = false) => {
@@ -78,7 +87,7 @@ export function TaskDetailPage() {
         const res = await api.getTaskDetail(id, roundNo);
         setData(res);
         if (res.activeRound) {
-          setLiveLogs(res.activeRound.logs || []);
+          setLiveLogs((res.activeRound.logs || []).slice(-2000));
           if (isRunningStatus(res.activeRound.status) && !silent) {
             setActiveTab('logs');
           }
@@ -100,7 +109,7 @@ export function TaskDetailPage() {
   const activeRoundId = activeRound?.id;
   const activeRunning = activeRound ? isRunningStatus(activeRound.status) : false;
 
-  // Subscribe to SSE live logs & stage transitions while running
+  // Subscribe to SSE live logs & stage transitions while running, with periodic polling fallback
   useEffect(() => {
     if (!id || !activeRoundId || !activeRunning) return;
 
@@ -112,7 +121,11 @@ export function TaskDetailPage() {
     es.addEventListener('log', (ev) => {
       try {
         const item = JSON.parse((ev as MessageEvent).data) as RoundLogItem;
-        setLiveLogs((prev) => (prev.some((x) => x.id === item.id) ? prev : [...prev, item]));
+        setLiveLogs((prev) => {
+          if (prev.some((x) => x.id === item.id)) return prev;
+          const next = [...prev, item];
+          return next.length > 2000 ? next.slice(-2000) : next;
+        });
       } catch {
         // ignore parse error
       }
@@ -137,14 +150,24 @@ export function TaskDetailPage() {
       }
     });
 
+    es.onerror = () => {
+      void loadDetail(selectedRoundNo, true);
+    };
+
+    // Safety fallback poll in case status transitioned before SSE attached or proxy dropped frames
+    const fallbackPoll = setInterval(() => {
+      void loadDetail(selectedRoundNo, true);
+    }, 5000);
+
     return () => {
+      clearInterval(fallbackPoll);
       es.close();
     };
   }, [id, activeRoundId, activeRunning, loadDetail, selectedRoundNo]);
 
   useEffect(() => {
-    if (activeTab === 'logs') {
-      logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (activeTab === 'logs' && shouldAutoScrollRef.current) {
+      logsEndRef.current?.scrollIntoView({ behavior: 'auto' });
     }
   }, [liveLogs.length, activeTab]);
 
@@ -211,9 +234,13 @@ export function TaskDetailPage() {
         baseCommitOverride: rerunIncremental ? rerunBaseCommit.trim() : '',
       });
       setRerunOpen(false);
-      setSelectedRoundNo(res.roundNo);
       setActiveTab('logs');
-      await loadDetail(res.roundNo);
+      shouldAutoScrollRef.current = true;
+      if (selectedRoundNo === res.roundNo) {
+        await loadDetail(res.roundNo);
+      } else {
+        setSelectedRoundNo(res.roundNo);
+      }
     } catch (err) {
       alert(err instanceof Error ? err.message : '发起复审失败');
     } finally {
@@ -671,7 +698,15 @@ export function TaskDetailPage() {
             )}
 
             {activeTab === 'logs' && (
-              <div className="rounded-lg bg-slate-950 text-slate-200 p-4 font-mono text-xs space-y-1.5 max-h-[65vh] overflow-y-auto">
+              <div
+                ref={logsContainerRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  shouldAutoScrollRef.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+                }}
+                className="rounded-lg bg-slate-950 text-slate-200 p-4 font-mono text-xs space-y-1.5 max-h-[65vh] overflow-y-auto"
+              >
                 {liveLogs.length === 0 ? (
                   <div className="text-slate-500">等待任务日志输出...</div>
                 ) : (

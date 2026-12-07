@@ -12,13 +12,17 @@ export function UsersPage() {
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<UserRole>('member');
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const res = await api.listUsers();
       setUsers(res.users);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : '加载成员列表失败');
     } finally {
       setLoading(false);
     }
@@ -78,6 +82,12 @@ export function UsersPage() {
           新增成员
         </button>
       </div>
+
+      {loadError && (
+        <div className="rounded-md bg-rose-50 border border-rose-200 px-4 py-3 text-sm text-rose-700">
+          {loadError}
+        </div>
+      )}
 
       <div className="rounded-lg bg-white border border-slate-200 overflow-hidden">
         <table className="w-full text-left border-collapse text-sm">

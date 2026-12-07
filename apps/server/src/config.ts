@@ -22,6 +22,7 @@ export interface ServerConfig {
   defaultLlmModel: string;
   maxWorkerConcurrency: number;
   cookieSecure: boolean;
+  corsAllowedOrigins: string[];
 }
 
 interface PersistedSecrets {
@@ -29,21 +30,32 @@ interface PersistedSecrets {
   encryptionKeyHex: string;
 }
 
-function loadOrCreateSecrets(dataDir: string): PersistedSecrets {
+export function loadOrCreateSecrets(dataDir: string): PersistedSecrets {
   fs.mkdirSync(dataDir, { recursive: true });
   const secretsPath = path.join(dataDir, '.secrets.json');
   if (fs.existsSync(secretsPath)) {
+    let parsed: Partial<PersistedSecrets>;
     try {
-      const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8')) as Partial<PersistedSecrets>;
-      if (parsed.jwtSecret && parsed.encryptionKeyHex && parsed.encryptionKeyHex.length === 64) {
-        return {
-          jwtSecret: parsed.jwtSecret,
-          encryptionKeyHex: parsed.encryptionKeyHex,
-        };
-      }
-    } catch {
-      // Fall through to regenerate
+      parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8')) as Partial<PersistedSecrets>;
+    } catch (err) {
+      throw new Error(
+        `无法解析持久化密钥文件 ${secretsPath}（拒绝自动覆盖以防已有加密凭据永久失效）: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+    if (
+      typeof parsed.jwtSecret === 'string' &&
+      parsed.jwtSecret.length >= 32 &&
+      typeof parsed.encryptionKeyHex === 'string' &&
+      /^[0-9a-fA-F]{64}$/.test(parsed.encryptionKeyHex)
+    ) {
+      return {
+        jwtSecret: parsed.jwtSecret,
+        encryptionKeyHex: parsed.encryptionKeyHex,
+      };
+    }
+    throw new Error(
+      `持久化密钥文件 ${secretsPath} 内容损坏或格式无效，请检查备份后手动修复（拒绝自动重建以防破坏已有加密数据）`,
+    );
   }
   const generated: PersistedSecrets = {
     jwtSecret: crypto.randomBytes(32).toString('hex'),
@@ -99,5 +111,9 @@ export function loadConfig(): ServerConfig {
     defaultLlmModel: process.env.DEFAULT_LLM_MODEL?.trim() || 'deepseek-chat',
     maxWorkerConcurrency: Math.max(1, Math.min(8, Number(process.env.MAX_WORKER_CONCURRENCY || 2))),
     cookieSecure: process.env.COOKIE_SECURE === 'true',
+    corsAllowedOrigins: (process.env.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }

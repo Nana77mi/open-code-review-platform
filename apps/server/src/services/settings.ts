@@ -40,6 +40,25 @@ export function getDecryptedSettings(db: AppDb, config: ServerConfig): Decrypted
   };
 }
 
+/**
+ * Retrieve the raw stored endpoint (without aliasing stage2 to stage1) for connectivity testing.
+ * Keeps `test-llm` behavior strictly consistent with `updateSystemSettings` when splitting Stage 2.
+ */
+export function getStoredEndpointForTest(
+  db: AppDb,
+  config: ServerConfig,
+  stage: 'stage1' | 'stage2',
+  stage2SameAsStage1?: boolean,
+): LlmEndpointConfig {
+  const raw = readRawSettings(db);
+  const effectiveStage = stage === 'stage2' && stage2SameAsStage1 === true ? 'stage1' : stage;
+  const endpoint = effectiveStage === 'stage2' ? raw.stage2 : raw.stage1;
+  return {
+    ...endpoint,
+    apiKey: decryptSecret(endpoint.apiKey, config.encryptionKey),
+  };
+}
+
 export function getMaskedSettings(db: AppDb, config: ServerConfig): MaskedSystemSettings {
   const raw = readRawSettings(db);
   const stage1Key = decryptSecret(raw.stage1.apiKey, config.encryptionKey);

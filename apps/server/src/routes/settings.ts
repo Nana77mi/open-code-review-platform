@@ -1,5 +1,3 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -11,14 +9,18 @@ import type { ServerConfig } from '../config.js';
 import type { AppDb } from '../db/index.js';
 import { testLlmEndpoint } from '../services/llm.js';
 import {
-  getDecryptedSettings,
   getMaskedSettings,
+  getStoredEndpointForTest,
   updateSystemSettings,
 } from '../services/settings.js';
 import type { ReviewWorkerPool } from '../services/worker.js';
+import { buildSafeChildEnv, killChildGracefully, spawnSafeProcess } from '../utils/process.js';
+import {
+  parseAndValidateExtraHeaders,
+  sameUrlOrigin,
+  validateHttpUrl,
+} from '../utils/url.js';
 import { createAuthGuards } from './auth-middleware.js';
-
-const execFileAsync = promisify(execFile);
 
 const LlmEndpointInputSchema = z.object({
   providerName: z.string().max(64).default('deepseek'),
@@ -46,17 +48,53 @@ const UpdateSettingsSchema = z.object({
   webhookUrl: z.string().max(500).optional().default(''),
 });
 
-async function checkBinaryVersion(bin: string, args: string[]): Promise<{ available: boolean; version: string }> {
-  try {
-    const { stdout, stderr } = await execFileAsync(bin, args, {
-      timeout: 5000,
-      shell: process.platform === 'win32',
-    });
-    const text = (stdout || stderr).trim().split(/\r?\n/)[0] || 'installed';
-    return { available: true, version: text.slice(0, 100) };
-  } catch {
-    return { available: false, version: '' };
-  }
+async function checkBinaryVersion(
+  bin: string,
+  args: string[],
+): Promise<{ available: boolean; version: string }> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (result: { available: boolean; version: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    try {
+      const child = spawnSafeProcess(bin, args, {
+        env: buildSafeChildEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const timer = setTimeout(() => {
+        killChildGracefully(child, 1000);
+        finish({ available: false, version: '' });
+      }, 5000);
+
+      child.stdout?.on('data', (b: Buffer) => {
+        if (stdout.length < 4096) stdout += b.toString('utf8');
+      });
+      child.stderr?.on('data', (b: Buffer) => {
+        if (stderr.length < 4096) stderr += b.toString('utf8');
+      });
+      child.on('error', () => {
+        clearTimeout(timer);
+        finish({ available: false, version: '' });
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          finish({ available: false, version: '' });
+          return;
+        }
+        const text = (stdout || stderr).trim().split(/\r?\n/)[0] || 'installed';
+        finish({ available: true, version: text.slice(0, 100) });
+      });
+    } catch {
+      finish({ available: false, version: '' });
+    }
+  });
 }
 
 export function registerSettingsRoutes(
@@ -65,7 +103,15 @@ export function registerSettingsRoutes(
   config: ServerConfig,
   worker: ReviewWorkerPool,
 ): void {
-  const { requireAdmin } = createAuthGuards(config);
+  const { requireAuth, requireAdmin } = createAuthGuards(config, db);
+
+  // Lightweight non-secret defaults exposed to all logged-in users (e.g. NewReviewModal)
+  app.get('/api/config/public', { preHandler: requireAuth }, async () => {
+    const settings = getMaskedSettings(db, config);
+    return {
+      defaultEngineMode: settings.defaultEngineMode,
+    };
+  });
 
   app.get('/api/settings', { preHandler: requireAdmin }, async () => {
     const settings = getMaskedSettings(db, config);
@@ -92,7 +138,26 @@ export function registerSettingsRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.issues[0]?.message || '配置参数无效' });
     }
-    const updated = updateSystemSettings(db, config, parsed.data);
+
+    const data = parsed.data;
+    try {
+      validateHttpUrl(data.stage1.baseUrl, 'Stage 1 Base URL');
+      if (!data.stage2SameAsStage1 || data.stage2.baseUrl.trim()) {
+        validateHttpUrl(data.stage2.baseUrl, 'Stage 2 Base URL');
+      }
+      if (data.webhookType !== 'none' && data.webhookUrl.trim()) {
+        validateHttpUrl(data.webhookUrl, 'Webhook URL');
+      }
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'URL 格式无效' });
+    }
+
+    const h1 = parseAndValidateExtraHeaders(data.stage1.extraHeadersJson);
+    if (!h1.ok) return reply.code(400).send({ error: `Stage 1 ${h1.error}` });
+    const h2 = parseAndValidateExtraHeaders(data.stage2.extraHeadersJson);
+    if (!h2.ok) return reply.code(400).send({ error: `Stage 2 ${h2.error}` });
+
+    const updated = updateSystemSettings(db, config, data);
     worker.kick();
     return { settings: updated };
   });
@@ -100,21 +165,51 @@ export function registerSettingsRoutes(
   app.post('/api/settings/test-llm', { preHandler: requireAdmin }, async (req, reply) => {
     const schema = z.object({
       stage: z.enum(['stage1', 'stage2']).default('stage1'),
+      stage2SameAsStage1: z.boolean().optional(),
       baseUrl: z.string().min(1),
       apiKey: z.string().optional(),
       model: z.string().min(1),
-      timeoutSec: z.coerce.number().optional().default(60),
+      timeoutSec: z.coerce.number().int().min(5).max(1800).optional().default(60),
       allowInsecureTls: z.boolean().optional().default(false),
-      extraHeadersJson: z.string().optional().default(''),
+      extraHeadersJson: z.string().max(2000).optional().default(''),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: '请填写完整的模型地址与模型名称' });
     }
 
-    const saved = getDecryptedSettings(db, config);
-    const fallbackKey = parsed.data.stage === 'stage2' ? saved.stage2.apiKey : saved.stage1.apiKey;
-    const apiKey = parsed.data.apiKey?.trim() || fallbackKey;
+    try {
+      validateHttpUrl(parsed.data.baseUrl, 'API Base URL');
+    } catch (err) {
+      return reply.code(400).send({
+        ok: false,
+        error: err instanceof Error ? err.message : 'API Base URL 格式无效',
+      });
+    }
+
+    const headersCheck = parseAndValidateExtraHeaders(parsed.data.extraHeadersJson);
+    if (!headersCheck.ok) {
+      return reply.code(400).send({ ok: false, error: headersCheck.error });
+    }
+
+    let apiKey = parsed.data.apiKey?.trim() || '';
+    if (!apiKey) {
+      const stored = getStoredEndpointForTest(
+        db,
+        config,
+        parsed.data.stage,
+        parsed.data.stage2SameAsStage1,
+      );
+      if (stored.apiKey) {
+        if (!sameUrlOrigin(parsed.data.baseUrl, stored.baseUrl)) {
+          return reply.code(400).send({
+            ok: false,
+            error: '模型网关主机地址已变更，为防止密钥泄漏，请重新填写 API Key 后再测试',
+          });
+        }
+        apiKey = stored.apiKey;
+      }
+    }
 
     const result = await testLlmEndpoint({
       providerName: 'test',

@@ -20,6 +20,7 @@ export function SettingsPage() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [runtime, setRuntime] = useState<SettingsResponse['runtime'] | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -101,6 +102,9 @@ export function SettingsPage() {
         setWebhookType(s.webhookType);
         setWebhookUrl(s.webhookUrl);
       })
+      .catch((err) => {
+        setLoadError(err instanceof Error ? err.message : '加载系统设置失败，请刷新页面后重试');
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -140,6 +144,7 @@ export function SettingsPage() {
     try {
       const res = await api.testLlm({
         stage,
+        stage2SameAsStage1,
         baseUrl: draft.baseUrl,
         apiKey: draft.apiKey || undefined,
         model: draft.model,
@@ -163,6 +168,27 @@ export function SettingsPage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loadError) return;
+    const validateHeaders = (raw: string, label: string): string | null => {
+      if (!raw.trim()) return null;
+      try {
+        const parsed = JSON.parse(raw.trim());
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return `${label}自定义请求头必须是 JSON 对象`;
+        }
+        return null;
+      } catch {
+        return `${label}自定义请求头不是合法 JSON`;
+      }
+    };
+    const hErr =
+      validateHeaders(stage1.extraHeadersJson, 'Stage 1 ') ||
+      validateHeaders(stage2.extraHeadersJson, 'Stage 2 ');
+    if (hErr) {
+      setMessage({ type: 'err', text: hErr });
+      return;
+    }
+
     setSaving(true);
     setMessage(null);
     try {
@@ -375,7 +401,7 @@ export function SettingsPage() {
         {isAdmin && (
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || Boolean(loadError)}
             className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
           >
             <Save className="w-4 h-4" />
@@ -383,6 +409,12 @@ export function SettingsPage() {
           </button>
         )}
       </div>
+
+      {loadError && (
+        <div className="rounded-md px-4 py-3 text-sm border bg-rose-50 border-rose-200 text-rose-700">
+          加载系统设置失败：{loadError}（已禁用保存以防覆盖现有配置，请刷新重试）
+        </div>
+      )}
 
       {message && (
         <div

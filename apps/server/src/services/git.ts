@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,6 +5,7 @@ import path from 'node:path';
 import type { DiffStat, RepoPlatform } from '@review-platform/shared';
 import type { ServerConfig } from '../config.js';
 import { scrubSecrets } from '../utils/crypto.js';
+import { buildSafeChildEnv, killChildGracefully, spawnSafeProcess } from '../utils/process.js';
 
 export interface GitRepoAuth {
   id: string;
@@ -79,20 +79,85 @@ export function resolveTokenUsername(platform: RepoPlatform, authUsername: strin
   }
 }
 
+const SCP_SSH_URL_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:[a-zA-Z0-9._/-]+$/;
+
+/**
+ * Validate and sanitize a Git remote URL.
+ * Enforces an explicit protocol allowlist (http/https/ssh or SCP-style SSH) and strips
+ * embedded userinfo so credentials are never persisted in `.git/config` or logs, while
+ * blocking Git argument injection (`--upload-pack=...`), `file://`, `ext::`, and local paths.
+ */
+export function validateGitUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Git 仓库地址不能为空');
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error('非法的 Git 仓库地址（禁止以 "-" 开头）');
+  }
+  if (/[\s\r\n\0]/.test(trimmed)) {
+    throw new Error('Git 仓库地址不能包含空白或控制字符');
+  }
+  if (trimmed.toLowerCase().startsWith('ext::') || trimmed.toLowerCase().startsWith('fd::')) {
+    throw new Error('不允许使用不安全的 Git 传输协议');
+  }
+
+  if (SCP_SSH_URL_RE.test(trimmed)) {
+    return trimmed;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Git 仓库地址格式无效，仅支持 http://、https:// 或标准 SSH 地址');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') {
+    throw new Error(`不支持的 Git 协议 "${parsed.protocol}"，仅允许 http://、https://、ssh://`);
+  }
+  if (!parsed.hostname) {
+    throw new Error('Git 仓库地址缺少有效主机名');
+  }
+
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  }
+  return trimmed;
+}
+
 /**
  * Strip embedded userinfo from URLs so credentials are never stored in .git/config or logs.
  */
 export function sanitizeGitUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      parsed.username = '';
-      parsed.password = '';
-      return parsed.toString();
-    }
-  } catch {
-    // SCP-like SSH URLs or local paths fall through unchanged
+  return validateGitUrl(rawUrl);
+}
+
+/**
+ * Validate branch names or commit refs supplied by users to prevent Git option/ref injection.
+ */
+export function validateGitRef(refName: string, label = '分支或引用'): string {
+  const trimmed = refName.trim();
+  if (!trimmed) {
+    throw new Error(`${label}不能为空`);
+  }
+  if (trimmed.length > 250) {
+    throw new Error(`${label}长度超出限制`);
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error(`非法的${label}（不能以 "-" 开头）`);
+  }
+  if (
+    /[\x00-\x1f\x7f\s~^:?*\[\\]/.test(trimmed) ||
+    trimmed.includes('..') ||
+    trimmed.includes('@{') ||
+    trimmed.endsWith('.') ||
+    trimmed.endsWith('/') ||
+    trimmed.endsWith('.lock')
+  ) {
+    throw new Error(`非法的${label}: ${trimmed}`);
   }
   return trimmed;
 }
@@ -113,23 +178,33 @@ function createAskpassHandle(auth: GitRepoAuth): AskpassHandle {
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rp-askpass-'));
+  try {
+    fs.chmodSync(tmpDir, 0o700);
+  } catch {
+    // chmod is best-effort on Windows
+  }
   const username = resolveTokenUsername(auth.platform, auth.authUsername);
   const isWin = process.platform === 'win32';
   const scriptPath = path.join(tmpDir, isWin ? 'askpass.cmd' : 'askpass.sh');
 
   if (isWin) {
-    // Windows cmd askpass script: echoes username or password based on prompt text
-    const script = [
+    // Delegate credential printing to a small Node script so cmd.exe never expands RP_GIT_PASS
+    const helperPath = path.join(tmpDir, 'askpass.cjs');
+    const helperScript = [
+      'const prompt = String(process.env.RP_ASKPASS_PROMPT || "").toLowerCase();',
+      'const val = prompt.includes("username") ? (process.env.RP_GIT_USER || "") : (process.env.RP_GIT_PASS || "");',
+      'process.stdout.write(val + "\\n");',
+      '',
+    ].join('\n');
+    fs.writeFileSync(helperPath, helperScript, 'utf8');
+
+    const cmdScript = [
       '@echo off',
-      'echo %1 | findstr /I "username" >nul',
-      'if %errorlevel%==0 (',
-      '  echo %RP_GIT_USER%',
-      ') else (',
-      '  echo %RP_GIT_PASS%',
-      ')',
+      'set "RP_ASKPASS_PROMPT=%~1"',
+      '"%RP_NODE_BIN%" "%~dp0askpass.cjs"',
       '',
     ].join('\r\n');
-    fs.writeFileSync(scriptPath, script, 'utf8');
+    fs.writeFileSync(scriptPath, cmdScript, 'utf8');
   } else {
     const script = [
       '#!/bin/sh',
@@ -148,6 +223,7 @@ function createAskpassHandle(auth: GitRepoAuth): AskpassHandle {
       GIT_ASKPASS: scriptPath,
       SSH_ASKPASS: scriptPath,
       GCM_INTERACTIVE: 'never',
+      RP_NODE_BIN: process.execPath,
       RP_GIT_USER: username,
       RP_GIT_PASS: auth.token,
     },
@@ -160,6 +236,8 @@ function createAskpassHandle(auth: GitRepoAuth): AskpassHandle {
     },
   };
 }
+
+const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export async function runGit(
   args: string[],
@@ -175,7 +253,14 @@ export async function runGit(
     ? createAskpassHandle(options.auth)
     : { env: { GIT_TERMINAL_PROMPT: '0' }, cleanup: () => {} };
 
-  const prefixArgs = ['-c', 'safe.directory=*'];
+  const prefixArgs = [
+    '-c',
+    'safe.directory=*',
+    '-c',
+    'protocol.file.allow=never',
+    '-c',
+    'protocol.ext.allow=never',
+  ];
   if (options.auth && !options.auth.sslVerify) {
     prefixArgs.push('-c', 'http.sslVerify=false');
   }
@@ -184,39 +269,46 @@ export async function runGit(
 
   try {
     return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn('git', fullArgs, {
+      const child = spawnSafeProcess('git', fullArgs, {
         cwd: options.cwd,
-        env: {
-          ...process.env,
+        env: buildSafeChildEnv({
           ...askpass.env,
           LC_ALL: 'C',
-        },
+        }),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
       let stdout = '';
       let stderr = '';
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
       let killedByTimeout = false;
 
       const timer = options.timeoutMs
         ? setTimeout(() => {
             killedByTimeout = true;
-            child.kill('SIGTERM');
+            killChildGracefully(child);
           }, options.timeoutMs)
         : null;
 
       const onAbort = () => {
-        child.kill('SIGTERM');
+        killChildGracefully(child);
       };
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdoutBytes < MAX_GIT_OUTPUT_BYTES) {
+          stdoutBytes += chunk.length;
+          stdout += chunk.toString('utf8');
+        }
       });
 
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr?.on('data', (chunk: Buffer) => {
         const text = scrubSecrets(chunk.toString('utf8'), secrets);
-        stderr += text;
+        if (stderrBytes < MAX_GIT_OUTPUT_BYTES) {
+          stderrBytes += chunk.length;
+          stderr += text;
+        }
         if (options.onLog) {
           for (const line of text.split(/\r?\n/)) {
             const trimmed = line.trim();
@@ -259,8 +351,8 @@ export async function listRemoteBranches(
   auth: GitRepoAuth,
   query?: string,
 ): Promise<RemoteBranchInfo[]> {
-  const cleanUrl = sanitizeGitUrl(auth.gitUrl);
-  const { stdout } = await runGit(['ls-remote', '--heads', cleanUrl], {
+  const cleanUrl = validateGitUrl(auth.gitUrl);
+  const { stdout } = await runGit(['ls-remote', '--heads', '--', cleanUrl], {
     auth,
     timeoutMs: 30_000,
   });
@@ -322,7 +414,12 @@ export async function prepareReviewWorktree(params: {
 }): Promise<PreparedWorktree> {
   const { config, auth, roundId, sourceBranch, targetBranch, baseCommitOverride, signal, onLog } = params;
   const bareRepoPath = path.join(config.reposDir, `${auth.id}.git`);
-  const cleanUrl = sanitizeGitUrl(auth.gitUrl);
+  const cleanUrl = validateGitUrl(auth.gitUrl);
+  const safeSourceBranch = validateGitRef(sourceBranch, '源分支');
+  const safeTargetBranch = validateGitRef(targetBranch, '目标分支');
+  const safeBaseCommit = baseCommitOverride?.trim()
+    ? validateGitRef(baseCommitOverride.trim(), '基线提交')
+    : '';
 
   // Serialize bare mirror fetch per repo to avoid ref lock contention
   await withRepoLock(auth.id, async () => {
@@ -330,9 +427,9 @@ export async function prepareReviewWorktree(params: {
       onLog?.(`初始化本地裸仓库缓存: ${auth.name}`);
       fs.mkdirSync(bareRepoPath, { recursive: true });
       await runGit(['init', '--bare'], { cwd: bareRepoPath, signal, timeoutMs: 30_000 });
-      await runGit(['remote', 'add', 'origin', cleanUrl], { cwd: bareRepoPath, signal, timeoutMs: 15_000 });
+      await runGit(['remote', 'add', '--', 'origin', cleanUrl], { cwd: bareRepoPath, signal, timeoutMs: 15_000 });
     } else {
-      await runGit(['remote', 'set-url', 'origin', cleanUrl], { cwd: bareRepoPath, signal, timeoutMs: 15_000 });
+      await runGit(['remote', 'set-url', '--', 'origin', cleanUrl], { cwd: bareRepoPath, signal, timeoutMs: 15_000 });
     }
 
     onLog?.(`拉取远程分支引用 (origin)...`);
@@ -352,13 +449,16 @@ export async function prepareReviewWorktree(params: {
     const candidates = [`refs/remotes/origin/${refName}`, refName];
     for (const candidate of candidates) {
       try {
-        const { stdout } = await runGit(['rev-parse', '--verify', `${candidate}^{commit}`], {
-          cwd: bareRepoPath,
-          signal,
-          timeoutMs: 15_000,
-        });
+        const { stdout } = await runGit(
+          ['rev-parse', '--verify', '--end-of-options', `${candidate}^{commit}`],
+          {
+            cwd: bareRepoPath,
+            signal,
+            timeoutMs: 15_000,
+          },
+        );
         const sha = stdout.trim();
-        if (sha) return sha;
+        if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
       } catch {
         // try next candidate
       }
@@ -366,12 +466,12 @@ export async function prepareReviewWorktree(params: {
     throw new Error(`找不到分支或提交引用: ${refName}`);
   };
 
-  const headSha = await resolveRef(sourceBranch);
-  const targetSha = await resolveRef(targetBranch);
+  const headSha = await resolveRef(safeSourceBranch);
+  const targetSha = await resolveRef(safeTargetBranch);
 
   let mergeBaseSha: string;
-  if (baseCommitOverride && baseCommitOverride.trim()) {
-    mergeBaseSha = await resolveRef(baseCommitOverride.trim());
+  if (safeBaseCommit) {
+    mergeBaseSha = await resolveRef(safeBaseCommit);
     onLog?.(`使用指定增量基线提交: ${mergeBaseSha.slice(0, 10)}`);
   } else {
     const { stdout } = await runGit(['merge-base', targetSha, headSha], {
@@ -380,8 +480,8 @@ export async function prepareReviewWorktree(params: {
       timeoutMs: 15_000,
     });
     mergeBaseSha = stdout.trim();
-    if (!mergeBaseSha) {
-      throw new Error(`无法计算 ${sourceBranch} 与 ${targetBranch} 的 merge-base（可能无共同祖先）`);
+    if (!/^[0-9a-f]{40,64}$/i.test(mergeBaseSha)) {
+      throw new Error(`无法计算 ${safeSourceBranch} 与 ${safeTargetBranch} 的 merge-base（可能无共同祖先）`);
     }
   }
 

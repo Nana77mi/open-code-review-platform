@@ -1,9 +1,9 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { LlmEndpointConfig, OcrEffort, Severity } from '@review-platform/shared';
 import type { ServerConfig } from '../config.js';
 import { scrubSecrets } from '../utils/crypto.js';
+import { buildSafeChildEnv, killChildGracefully, spawnSafeProcess } from '../utils/process.js';
 import { normalizeOpenAiBaseUrl } from './llm.js';
 
 export interface OcrRawFinding {
@@ -144,6 +144,8 @@ export function parseOcrOutputJson(rawJsonText: string): {
   };
 }
 
+const MAX_OCR_OUTPUT_BYTES = 32 * 1024 * 1024;
+
 function runOcrCommand(
   ocrBin: string,
   args: string[],
@@ -157,36 +159,47 @@ function runOcrCommand(
   },
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(ocrBin, args, {
-      cwd: options.cwd,
-      env: options.env,
-      shell: process.platform === 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    let child;
+    try {
+      child = spawnSafeProcess(ocrBin, args, {
+        cwd: options.cwd,
+        env: options.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      reject(new Error(`无法启动 OCR CLI (${ocrBin}): ${err instanceof Error ? err.message : String(err)}`));
+      return;
+    }
 
     let stdout = '';
     let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let timedOut = false;
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+      killChildGracefully(child, 5000);
     }, options.timeoutMs);
 
     const onAbort = () => {
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+      killChildGracefully(child, 5000);
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
-    child.stdout.on('data', (buf: Buffer) => {
-      stdout += buf.toString('utf8');
+    child.stdout?.on('data', (buf: Buffer) => {
+      if (stdoutBytes < MAX_OCR_OUTPUT_BYTES) {
+        stdoutBytes += buf.length;
+        stdout += buf.toString('utf8');
+      }
     });
 
-    child.stderr.on('data', (buf: Buffer) => {
+    child.stderr?.on('data', (buf: Buffer) => {
       const clean = scrubSecrets(buf.toString('utf8'), options.secrets);
-      stderr += clean;
+      if (stderrBytes < MAX_OCR_OUTPUT_BYTES) {
+        stderrBytes += buf.length;
+        stderr += clean;
+      }
       if (options.onLog) {
         for (const line of clean.split(/\r?\n/)) {
           const trimmed = line.trim();
@@ -245,8 +258,7 @@ export async function runAlibabaOcrStage(params: {
   const normalizedBaseUrl = normalizeOpenAiBaseUrl(params.endpoint.baseUrl);
   const secrets = params.endpoint.apiKey ? [params.endpoint.apiKey] : [];
 
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+  const env = buildSafeChildEnv({
     HOME: ocrHome,
     USERPROFILE: ocrHome,
     XDG_CONFIG_HOME: path.join(ocrHome, '.config'),
@@ -255,10 +267,15 @@ export async function runAlibabaOcrStage(params: {
     GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: 'safe.directory',
     GIT_CONFIG_VALUE_0: '*',
-  };
+  });
 
   try {
     params.onLog(`配置隔离 OCR 运行环境 (model=${params.endpoint.model}, effort=${params.effort})`);
+    if (params.endpoint.allowInsecureTls) {
+      params.onLog(
+        '提示：Stage 1 OCR CLI 为 Go 可执行程序，不支持跳过 TLS 校验；若内网网关使用自签证书，请将企业根证书 .crt 挂载至容器 /certs 目录。',
+      );
+    }
 
     const configPairs: Array<[string, string]> = [
       ['provider', providerKey],

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   renderReviewReportMarkdown,
   type EngineMode,
@@ -38,10 +40,18 @@ interface QueuedRoundRow {
   creator_username: string;
 }
 
+interface ActiveRunEntry {
+  taskId: string;
+  repoId: string;
+  controller: AbortController;
+  promise: Promise<void>;
+}
+
 export class ReviewWorkerPool {
-  private activeControllers = new Map<string, AbortController>();
+  private activeRuns = new Map<string, ActiveRunEntry>();
   private pollingTimer: NodeJS.Timeout | null = null;
   private isDraining = false;
+  private stopped = false;
 
   constructor(
     private readonly db: AppDb,
@@ -49,27 +59,37 @@ export class ReviewWorkerPool {
   ) {}
 
   start(): void {
+    this.stopped = false;
     this.recoverInterruptedRounds();
     this.kick();
     this.pollingTimer = setInterval(() => this.kick(), 3000);
     this.pollingTimer.unref();
   }
 
-  stop(): void {
+  async stop(timeoutMs = 10_000): Promise<void> {
+    this.stopped = true;
     if (this.pollingTimer) {
       clearInterval(this.pollingTimer);
       this.pollingTimer = null;
     }
-    for (const controller of this.activeControllers.values()) {
-      controller.abort();
+    const pending: Promise<void>[] = [];
+    for (const run of this.activeRuns.values()) {
+      run.controller.abort();
+      pending.push(run.promise);
     }
-    this.activeControllers.clear();
+    if (pending.length > 0) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref()),
+      ]);
+    }
+    this.activeRuns.clear();
   }
 
   cancelRound(roundId: string): boolean {
-    const controller = this.activeControllers.get(roundId);
-    if (controller) {
-      controller.abort();
+    const active = this.activeRuns.get(roundId);
+    if (active) {
+      active.controller.abort();
       return true;
     }
     // If queued in DB, mark cancelled directly
@@ -100,20 +120,79 @@ export class ReviewWorkerPool {
     return false;
   }
 
+  async cancelAndWaitForTask(taskId: string, timeoutMs = 5_000): Promise<void> {
+    const rounds = this.db
+      .prepare('SELECT id FROM review_rounds WHERE task_id = ?')
+      .all(taskId) as Array<{ id: string }>;
+    const waiting: Promise<void>[] = [];
+    for (const r of rounds) {
+      const active = this.activeRuns.get(r.id);
+      if (active) {
+        active.controller.abort();
+        waiting.push(active.promise);
+      } else {
+        this.cancelRound(r.id);
+      }
+    }
+    if (waiting.length > 0) {
+      await Promise.race([
+        Promise.allSettled(waiting),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref()),
+      ]);
+    }
+  }
+
+  async cancelAndWaitForRepo(repoId: string, timeoutMs = 5_000): Promise<void> {
+    const rounds = this.db
+      .prepare(
+        `SELECT rr.id FROM review_rounds rr
+         JOIN review_tasks rt ON rt.id = rr.task_id
+         WHERE rt.repo_id = ?`,
+      )
+      .all(repoId) as Array<{ id: string }>;
+    const waiting: Promise<void>[] = [];
+    for (const r of rounds) {
+      const active = this.activeRuns.get(r.id);
+      if (active) {
+        active.controller.abort();
+        waiting.push(active.promise);
+      } else {
+        this.cancelRound(r.id);
+      }
+    }
+    if (waiting.length > 0) {
+      await Promise.race([
+        Promise.allSettled(waiting),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref()),
+      ]);
+    }
+  }
+
   kick(): void {
-    if (this.isDraining) return;
+    if (this.isDraining || this.stopped) return;
     this.isDraining = true;
     try {
       const settings = getDecryptedSettings(this.db, this.config);
       const limit = Math.max(1, settings.maxWorkerConcurrency || this.config.maxWorkerConcurrency);
-      while (this.activeControllers.size < limit) {
+      while (this.activeRuns.size < limit && !this.stopped) {
         const next = this.claimNextQueuedRound();
         if (!next) break;
         const controller = new AbortController();
-        this.activeControllers.set(next.round_id, controller);
-        void this.executeRound(next, controller).finally(() => {
-          this.activeControllers.delete(next.round_id);
-          this.kick();
+        const promise = this.executeRound(next, controller)
+          .catch((err) => {
+            console.error(`[worker] Unhandled error in round ${next.round_id}:`, err);
+          })
+          .finally(() => {
+            this.activeRuns.delete(next.round_id);
+            if (!this.stopped) {
+              this.kick();
+            }
+          });
+        this.activeRuns.set(next.round_id, {
+          taskId: next.task_id,
+          repoId: next.repo_id,
+          controller,
+          promise,
         });
       }
     } finally {
@@ -145,6 +224,18 @@ export class ReviewWorkerPool {
            WHERE id = ?`,
         )
         .run(now, row.task_id);
+    }
+
+    // Sweep stale ephemeral worktrees and run dirs (which may hold OCR config from an abrupt SIGKILL)
+    for (const dir of [this.config.worktreesDir, this.config.runsDir]) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        for (const entry of fs.readdirSync(dir)) {
+          fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+        }
+      } catch {
+        // best-effort cleanup
+      }
     }
   }
 
@@ -205,6 +296,14 @@ export class ReviewWorkerPool {
     return row;
   }
 
+  private roundExists(roundId: string): boolean {
+    try {
+      return Boolean(this.db.prepare('SELECT 1 FROM review_rounds WHERE id = ?').get(roundId));
+    } catch {
+      return false;
+    }
+  }
+
   private appendLog(
     roundId: string,
     taskId: string,
@@ -213,37 +312,45 @@ export class ReviewWorkerPool {
     level: 'info' | 'warn' | 'error' = 'info',
   ): void {
     const ts = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `INSERT INTO round_logs (round_id, ts, level, stage, message) VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(roundId, ts, level, stage, message);
+    try {
+      const res = this.db
+        .prepare(
+          `INSERT INTO round_logs (round_id, ts, level, stage, message) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(roundId, ts, level, stage, message);
 
-    eventBus.emitLog({
-      id: Number(res.lastInsertRowid),
-      roundId,
-      taskId,
-      ts,
-      level,
-      stage,
-      message,
-    });
+      eventBus.emitLog({
+        id: Number(res.lastInsertRowid),
+        roundId,
+        taskId,
+        ts,
+        level,
+        stage,
+        message,
+      });
+    } catch {
+      // Round/task may have been deleted or DB closed during graceful shutdown
+    }
   }
 
   private updateStage(roundId: string, taskId: string, stage: TaskStatus): void {
     const now = new Date().toISOString();
-    this.db
-      .prepare(`UPDATE review_rounds SET status = ?, current_stage = ? WHERE id = ?`)
-      .run(stage, stage, roundId);
-    this.db
-      .prepare(`UPDATE review_tasks SET status = ?, current_stage = ?, updated_at = ? WHERE id = ?`)
-      .run(stage, stage, now, taskId);
-    eventBus.emitStatus({
-      roundId,
-      taskId,
-      status: stage,
-      currentStage: stage,
-    });
+    try {
+      this.db
+        .prepare(`UPDATE review_rounds SET status = ?, current_stage = ? WHERE id = ?`)
+        .run(stage, stage, roundId);
+      this.db
+        .prepare(`UPDATE review_tasks SET status = ?, current_stage = ?, updated_at = ? WHERE id = ?`)
+        .run(stage, stage, now, taskId);
+      eventBus.emitStatus({
+        roundId,
+        taskId,
+        status: stage,
+        currentStage: stage,
+      });
+    } catch {
+      // Ignore if round/task was deleted mid-flight
+    }
   }
 
   private async executeRound(job: QueuedRoundRow, controller: AbortController): Promise<void> {
@@ -386,7 +493,7 @@ export class ReviewWorkerPool {
         finalResult = synthesizeOcrOnlyResult({
           sourceBranch: job.source_branch,
           ocrFindings: [],
-          usage: totalUsage,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
         });
         finalResult.summary = `分支 \`${job.source_branch}\` 相对 \`${job.target_branch}\` 无有效代码差异，无需修改。`;
       } else if (job.engine_mode === 'agent_only') {
@@ -441,7 +548,8 @@ export class ReviewWorkerPool {
           finalResult = synthesizeOcrOnlyResult({
             sourceBranch: job.source_branch,
             ocrFindings: ocrResult.findings,
-            usage: totalUsage,
+            // OCR usage was already accumulated into totalUsage above; pass zero stage-2 delta to avoid double-counting
+            usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
           });
         } else {
           // Stage 2: High-precision Verifier Agent
@@ -622,6 +730,7 @@ export class ReviewWorkerPool {
         summary: finalResult.summary,
         creatorName: job.creator_username,
         durationSec: Math.round(durationMs / 1000),
+        onWarn: (msg) => this.appendLog(job.round_id, job.task_id, 'completed', msg, 'warn'),
       });
     } catch (err) {
       const durationMs = Date.now() - startedMs;
@@ -630,29 +739,36 @@ export class ReviewWorkerPool {
       const finalStatus: TaskStatus = isCancelled ? 'cancelled' : 'failed';
       const errMsg = err instanceof Error ? err.message : String(err);
 
-      this.appendLog(
-        job.round_id,
-        job.task_id,
-        finalStatus,
-        isCancelled ? '任务已被用户取消' : `审核失败: ${errMsg}`,
-        isCancelled ? 'warn' : 'error',
-      );
+      // Skip DB state updates if task/round was deleted while this round was aborting
+      if (this.roundExists(job.round_id)) {
+        this.appendLog(
+          job.round_id,
+          job.task_id,
+          finalStatus,
+          isCancelled ? '任务已被用户取消' : `审核失败: ${errMsg}`,
+          isCancelled ? 'warn' : 'error',
+        );
 
-      this.db
-        .prepare(
-          `UPDATE review_rounds
-           SET status = ?, current_stage = ?, duration_ms = ?, error_message = ?, finished_at = ?
-           WHERE id = ?`,
-        )
-        .run(finalStatus, finalStatus, durationMs, isCancelled ? '' : errMsg, now, job.round_id);
+        try {
+          this.db
+            .prepare(
+              `UPDATE review_rounds
+               SET status = ?, current_stage = ?, duration_ms = ?, error_message = ?, finished_at = ?
+               WHERE id = ?`,
+            )
+            .run(finalStatus, finalStatus, durationMs, isCancelled ? '' : errMsg, now, job.round_id);
 
-      this.db
-        .prepare(
-          `UPDATE review_tasks
-           SET status = ?, current_stage = ?, latest_duration_ms = ?, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(finalStatus, finalStatus, durationMs, now, job.task_id);
+          this.db
+            .prepare(
+              `UPDATE review_tasks
+               SET status = ?, current_stage = ?, latest_duration_ms = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(finalStatus, finalStatus, durationMs, now, job.task_id);
+        } catch {
+          // Ignore write errors if row was concurrently deleted or DB closed
+        }
+      }
 
       eventBus.emitStatus({
         roundId: job.round_id,

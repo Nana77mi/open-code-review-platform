@@ -6,12 +6,12 @@ FROM node:22-bookworm-slim AS builder
 WORKDIR /workspace
 RUN corepack enable && corepack prepare pnpm@10.33.2 --activate
 
-COPY package.json pnpm-workspace.yaml tsconfig.base.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/
 COPY apps/server/package.json apps/server/tsconfig.json ./apps/server/
 COPY apps/web/package.json apps/web/tsconfig.json ./apps/web/
 
-RUN pnpm install --no-frozen-lockfile
+RUN pnpm install --frozen-lockfile
 
 COPY packages/shared ./packages/shared
 COPY apps/server ./apps/server
@@ -30,17 +30,20 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PORT=3000 \
     DATA_DIR=/data \
     WEB_DIST_DIR=/app/web/dist \
-    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
-# Install Git (>= 2.43 on Ubuntu 24.04, satisfying Alibaba OCR >= 2.41), CA certs, tzdata, curl
+# Install Git (>= 2.43 on Ubuntu 24.04, satisfying Alibaba OCR >= 2.41), CA certs, tzdata, curl, gosu
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ca-certificates \
     tzdata \
     curl \
+    gosu \
     openssh-client \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
     && echo $TZ > /etc/timezone \
+    && useradd --system --create-home --home-dir /home/review --shell /usr/sbin/nologin review \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy Node.js 22 LTS runtime from official Node image (glibc compatible with Ubuntu 24.04)
@@ -63,7 +66,8 @@ COPY --from=builder /workspace/apps/web/dist /app/web/dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
     && chmod +x /usr/local/bin/docker-entrypoint.sh \
-    && mkdir -p /data /certs
+    && mkdir -p /data /certs \
+    && chown -R review:review /app /data /home/review
 
 VOLUME ["/data"]
 EXPOSE 3000

@@ -1,5 +1,6 @@
 import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import type { LlmEndpointConfig } from '@review-platform/shared';
+import { parseAndValidateExtraHeaders } from '../utils/url.js';
 
 export interface ChatToolDefinition {
   type: 'function';
@@ -42,6 +43,12 @@ export interface ChatCompletionResult {
   usage: TokenUsage;
 }
 
+const REASONER_MODEL_RE = /(?:^|[-_/.:])(reasoner|r1|o1|o3|o4)(?:$|[-_/.:])/i;
+
+export function isReasonerModelName(model: string): boolean {
+  return REASONER_MODEL_RE.test(model.trim());
+}
+
 export function normalizeOpenAiBaseUrl(rawUrl: string): string {
   let trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (!trimmed) {
@@ -65,25 +72,46 @@ export function resolveChatCompletionsUrl(rawUrl: string): string {
 }
 
 function parseExtraHeaders(jsonStr?: string): Record<string, string> {
-  if (!jsonStr || !jsonStr.trim()) return {};
-  try {
-    const parsed = JSON.parse(jsonStr) as Record<string, unknown>;
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === 'string') out[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
-  }
+  const parsed = parseAndValidateExtraHeaders(jsonStr);
+  return parsed.ok ? parsed.headers : {};
 }
 
-function createDispatcher(allowInsecureTls: boolean, timeoutMs: number): Dispatcher | undefined {
-  return new Agent({
-    headersTimeout: timeoutMs,
-    bodyTimeout: timeoutMs,
+const dispatcherPool = new Map<string, Agent>();
+const MAX_POOLED_DISPATCHERS = 16;
+
+function getPooledDispatcher(allowInsecureTls: boolean, timeoutMs: number): Dispatcher {
+  const bucketedTimeout = Math.ceil(timeoutMs / 10_000) * 10_000;
+  const key = `${allowInsecureTls ? '1' : '0'}:${bucketedTimeout}`;
+  const existing = dispatcherPool.get(key);
+  if (existing) {
+    // Refresh LRU order
+    dispatcherPool.delete(key);
+    dispatcherPool.set(key, existing);
+    return existing;
+  }
+
+  if (dispatcherPool.size >= MAX_POOLED_DISPATCHERS) {
+    const oldestKey = dispatcherPool.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = dispatcherPool.get(oldestKey);
+      dispatcherPool.delete(oldestKey);
+      void oldest?.close().catch(() => {});
+    }
+  }
+
+  const agent = new Agent({
+    headersTimeout: bucketedTimeout,
+    bodyTimeout: bucketedTimeout,
     connect: allowInsecureTls ? { rejectUnauthorized: false } : undefined,
   });
+  dispatcherPool.set(key, agent);
+  return agent;
+}
+
+export async function closeLlmDispatchers(): Promise<void> {
+  const agents = [...dispatcherPool.values()];
+  dispatcherPool.clear();
+  await Promise.allSettled(agents.map((a) => a.close()));
 }
 
 export async function callChatCompletion(
@@ -107,7 +135,7 @@ export async function callChatCompletion(
 
   const url = resolveChatCompletionsUrl(endpoint.baseUrl);
   const timeoutMs = Math.max(30_000, (endpoint.timeoutSec || 300) * 1000);
-  const maxRetries = options.maxRetries ?? 3;
+  const maxRetries = Math.max(1, options.maxRetries ?? 3);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...parseExtraHeaders(endpoint.extraHeadersJson),
@@ -116,7 +144,7 @@ export async function callChatCompletion(
     headers.Authorization = `Bearer ${endpoint.apiKey}`;
   }
 
-  const isReasonerModel = /reasoner|r1|o1|o3/i.test(endpoint.model);
+  const isReasonerModel = isReasonerModelName(endpoint.model);
 
   const buildBody = (includeTemperature: boolean): Record<string, unknown> => {
     const body: Record<string, unknown> = {
@@ -140,103 +168,112 @@ export async function callChatCompletion(
   };
 
   let includeTemperature = true;
+  let tempFallbackUsed = false;
   let lastError: Error | null = null;
-  const dispatcher = createDispatcher(endpoint.allowInsecureTls, timeoutMs);
+  const dispatcher = getPooledDispatcher(endpoint.allowInsecureTls, timeoutMs);
 
-  try {
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  let attempt = 0;
+  while (attempt < maxRetries) {
+    attempt += 1;
+    if (options.signal?.aborted) {
+      throw new Error('任务已取消');
+    }
+
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+    const onParentAbort = () => timeoutController.abort();
+    options.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      const res = await undiciFetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(buildBody(includeTemperature)),
+        signal: timeoutController.signal,
+        dispatcher,
+      });
+
+      const text = await res.text();
+      if (!res.ok) {
+        lastError = new Error(`LLM HTTP ${res.status}: ${text.slice(0, 600)}`);
+        // Graceful one-time retry without temperature even when maxRetries === 1
+        if (
+          res.status === 400 &&
+          includeTemperature &&
+          !tempFallbackUsed &&
+          /temperature/i.test(text)
+        ) {
+          includeTemperature = false;
+          tempFallbackUsed = true;
+          attempt -= 1;
+          continue;
+        }
+        const retryable = [408, 429, 500, 502, 503, 504].includes(res.status);
+        if (retryable && attempt < maxRetries) {
+          await sleep(Math.min(15_000, 1500 * attempt * attempt), options.signal);
+          continue;
+        }
+        throw lastError;
+      }
+
+      let data: {
+        choices?: Array<{
+          message?: {
+            content?: string | null;
+            reasoning_content?: string | null;
+            tool_calls?: ChatToolCall[];
+          };
+          finish_reason?: string;
+        }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      };
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error(`LLM 返回了非 JSON 响应 (HTTP ${res.status}): ${text.slice(0, 300)}`);
+      }
+
+      const choice = data.choices?.[0];
+      if (!choice?.message) {
+        throw new Error(`LLM 响应缺少 choices[0].message: ${text.slice(0, 400)}`);
+      }
+
+      return {
+        content: choice.message.content ?? '',
+        reasoningContent: choice.message.reasoning_content ?? undefined,
+        toolCalls: Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : [],
+        finishReason: choice.finish_reason || 'stop',
+        usage: {
+          promptTokens: data.usage?.prompt_tokens || 0,
+          completionTokens: data.usage?.completion_tokens || 0,
+          totalTokens: data.usage?.total_tokens || 0,
+        },
+      };
+    } catch (err) {
       if (options.signal?.aborted) {
         throw new Error('任务已取消');
       }
-
-      const timeoutController = new AbortController();
-      const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
-      const onParentAbort = () => timeoutController.abort();
-      options.signal?.addEventListener('abort', onParentAbort, { once: true });
-
-      try {
-        const res = await undiciFetch(url, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(buildBody(includeTemperature)),
-          signal: timeoutController.signal,
-          dispatcher,
-        });
-
-        const text = await res.text();
-        if (!res.ok) {
-          // Graceful retry without temperature if a reasoning/internal model rejects it
-          if (res.status === 400 && includeTemperature && /temperature/i.test(text)) {
-            includeTemperature = false;
-            continue;
-          }
-          const retryable = [408, 429, 500, 502, 503, 504].includes(res.status);
-          lastError = new Error(`LLM HTTP ${res.status}: ${text.slice(0, 600)}`);
-          if (retryable && attempt < maxRetries) {
-            await sleep(Math.min(15_000, 1500 * attempt * attempt), options.signal);
-            continue;
-          }
-          throw lastError;
-        }
-
-        const data = JSON.parse(text) as {
-          choices?: Array<{
-            message?: {
-              content?: string | null;
-              reasoning_content?: string | null;
-              tool_calls?: ChatToolCall[];
-            };
-            finish_reason?: string;
-          }>;
-          usage?: {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-            total_tokens?: number;
-          };
-        };
-
-        const choice = data.choices?.[0];
-        if (!choice?.message) {
-          throw new Error(`LLM 响应缺少 choices[0].message: ${text.slice(0, 400)}`);
-        }
-
-        return {
-          content: choice.message.content ?? '',
-          reasoningContent: choice.message.reasoning_content ?? undefined,
-          toolCalls: Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : [],
-          finishReason: choice.finish_reason || 'stop',
-          usage: {
-            promptTokens: data.usage?.prompt_tokens || 0,
-            completionTokens: data.usage?.completion_tokens || 0,
-            totalTokens: data.usage?.total_tokens || 0,
-          },
-        };
-      } catch (err) {
-        if (options.signal?.aborted) {
-          throw new Error('任务已取消');
-        }
-        const errorObj = err instanceof Error ? err : new Error(String(err));
-        lastError = errorObj;
-        const isTransient =
-          errorObj.name === 'AbortError' ||
-          /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket|network/i.test(errorObj.message);
-        if (isTransient && attempt < maxRetries) {
-          await sleep(Math.min(15_000, 2000 * attempt), options.signal);
-          continue;
-        }
-        throw errorObj;
-      } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onParentAbort);
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      lastError = errorObj;
+      const isTransient =
+        errorObj.name === 'AbortError' ||
+        /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket|network/i.test(errorObj.message);
+      if (isTransient && attempt < maxRetries) {
+        await sleep(Math.min(15_000, 2000 * attempt), options.signal);
+        continue;
       }
-    }
-
-    throw lastError || new Error('LLM 调用失败');
-  } finally {
-    if (dispatcher && 'close' in dispatcher && typeof dispatcher.close === 'function') {
-      await dispatcher.close().catch(() => {});
+      throw errorObj;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onParentAbort);
     }
   }
+
+  throw lastError || new Error('LLM 调用失败');
 }
 
 export async function testLlmEndpoint(
@@ -272,14 +309,14 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(new Error('任务已取消'));
       return;
     }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(timer);
-        reject(new Error('任务已取消'));
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('任务已取消'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
