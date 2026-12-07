@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { X, RefreshCw, ChevronDown, ChevronRight, AlertCircle } from 'lucide-react';
 import type { EngineMode } from '@review-platform/shared';
@@ -28,37 +28,62 @@ export function NewReviewModal({ open, onClose, onCreated }: NewReviewModalProps
   const [baseCommitOverride, setBaseCommitOverride] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const branchReqSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
     setError('');
-    void api
-      .listRepos()
-      .then((res) => {
+    let cancelled = false;
+    void Promise.all([
+      api.listRepos(),
+      api.getPublicConfig().catch(() => null),
+    ])
+      .then(([res, pubCfg]) => {
+        if (cancelled) return;
         setRepos(res.repos);
-        if (res.repos.length > 0 && !repoId) {
+        if (pubCfg?.defaultEngineMode) {
+          setEngineMode(pubCfg.defaultEngineMode);
+        }
+        if (res.repos.length === 0) {
+          setRepoId('');
+          return;
+        }
+        const currentExists = res.repos.some((r) => r.id === repoId);
+        if (!repoId || !currentExists) {
           setRepoId(res.repos[0].id);
           setTargetBranch(res.repos[0].defaultTargetBranch || 'main');
         }
       })
-      .catch((err) => setError(err instanceof Error ? err.message : '加载仓库列表失败'));
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : '加载仓库列表失败');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open]);
 
   const fetchBranches = async (id: string) => {
     if (!id) return;
+    const seq = ++branchReqSeqRef.current;
     setLoadingBranches(true);
     setBranchError('');
     try {
       const res = await api.listRepoBranches(id);
+      if (seq !== branchReqSeqRef.current) return;
       setBranches(res.branches);
       if (res.defaultTargetBranch) {
         setTargetBranch(res.defaultTargetBranch);
       }
     } catch (err) {
+      if (seq !== branchReqSeqRef.current) return;
       setBranches([]);
       setBranchError(err instanceof Error ? err.message : '拉取远程分支失败');
     } finally {
-      setLoadingBranches(false);
+      if (seq === branchReqSeqRef.current) {
+        setLoadingBranches(false);
+      }
     }
   };
 

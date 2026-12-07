@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${derived}`;
+}
+
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
@@ -15,6 +24,25 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   const expected = Buffer.from(keyHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  const expected = Buffer.from(keyHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+/**
+ * Deterministic short fingerprint of a user's password hash keyed with the server JWT secret.
+ * Embedded in JWT claims so password changes immediately invalidate prior sessions.
+ */
+export function computePasswordVersion(passwordHash: string, jwtSecret: string): string {
+  return crypto.createHmac('sha256', jwtSecret).update(passwordHash).digest('hex').slice(0, 16);
 }
 
 export function encryptSecret(plaintext: string, key: Buffer): string {
@@ -81,6 +109,10 @@ export function scrubSecrets(input: string, secrets: string[]): string {
   for (const s of secrets) {
     if (s && s.length >= 6) {
       result = result.split(s).join('***REDACTED***');
+      const encoded = encodeURIComponent(s);
+      if (encoded !== s && encoded.length >= 6) {
+        result = result.split(encoded).join('***REDACTED***');
+      }
     }
   }
   return result;

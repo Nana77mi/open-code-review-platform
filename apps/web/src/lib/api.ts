@@ -341,6 +341,7 @@ export const api = {
     ),
 
   // Settings
+  getPublicConfig: () => request<{ defaultEngineMode: EngineMode }>('/api/config/public'),
   getSettings: () => request<SettingsResponse>('/api/settings'),
   updateSettings: (payload: Record<string, unknown>) =>
     request<{ settings: SettingsResponse['settings'] }>('/api/settings', {

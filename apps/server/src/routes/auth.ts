@@ -6,10 +6,58 @@ import { z } from 'zod';
 import type { UserRole } from '@review-platform/shared';
 import type { ServerConfig } from '../config.js';
 import type { AppDb } from '../db/index.js';
-import { hashPassword, verifyPassword } from '../utils/crypto.js';
+import {
+  computePasswordVersion,
+  hashPasswordAsync,
+  verifyPasswordAsync,
+} from '../utils/crypto.js';
 import { signJwt } from '../utils/jwt.js';
 import { generateApiToken } from '../services/api-tokens.js';
 import { AUTH_COOKIE_NAME, createAuthGuards } from './auth-middleware.js';
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createLoginRateLimiter() {
+  const buckets = new Map<string, RateBucket>();
+
+  const prune = (now: number) => {
+    if (buckets.size < 200) return;
+    for (const [k, b] of buckets.entries()) {
+      if (b.resetAt <= now) buckets.delete(k);
+    }
+  };
+
+  return {
+    isBlocked(key: string): { blocked: boolean; retryAfterSec: number } {
+      const now = Date.now();
+      const b = buckets.get(key);
+      if (!b || b.resetAt <= now) return { blocked: false, retryAfterSec: 0 };
+      if (b.count >= LOGIN_MAX_FAILURES) {
+        return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((b.resetAt - now) / 1000)) };
+      }
+      return { blocked: false, retryAfterSec: 0 };
+    },
+    recordFailure(key: string): void {
+      const now = Date.now();
+      prune(now);
+      const b = buckets.get(key);
+      if (!b || b.resetAt <= now) {
+        buckets.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+      } else {
+        b.count += 1;
+      }
+    },
+    clear(key: string): void {
+      buckets.delete(key);
+    },
+  };
+}
 
 const LoginSchema = z.object({
   username: z.string().min(1).max(64),
@@ -38,39 +86,20 @@ const CreateApiTokenSchema = z.object({
 });
 
 export function registerAuthRoutes(app: FastifyInstance, db: AppDb, config: ServerConfig): void {
-  const { requireAuth, requireAdmin } = createAuthGuards(config);
+  const { requireAuth, requireAdmin } = createAuthGuards(config, db);
+  const loginLimiter = createLoginRateLimiter();
 
-  app.post('/api/auth/login', async (req, reply) => {
-    const parsed = LoginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: '请输入用户名和密码' });
-    }
-
-    const { username, password } = parsed.data;
-    const user = db
-      .prepare(
-        `SELECT id, username, display_name, password_hash, role FROM users WHERE username = ?`,
-      )
-      .get(username.trim()) as
-      | {
-          id: string;
-          username: string;
-          display_name: string;
-          password_hash: string;
-          role: UserRole;
-        }
-      | undefined;
-
-    if (!user || !verifyPassword(password, user.password_hash)) {
-      return reply.code(401).send({ error: '用户名或密码错误' });
-    }
-
+  const setSessionCookie = (
+    reply: { setCookie: (name: string, val: string, opts: Record<string, unknown>) => unknown },
+    user: { id: string; username: string; display_name: string; role: UserRole; password_hash: string },
+  ) => {
     const token = signJwt(
       {
         sub: user.id,
         username: user.username,
         displayName: user.display_name,
         role: user.role,
+        pv: computePasswordVersion(user.password_hash, config.jwtSecret),
       },
       config.jwtSecret,
     );
@@ -82,6 +111,46 @@ export function registerAuthRoutes(app: FastifyInstance, db: AppDb, config: Serv
       path: '/',
       maxAge: 60 * 60 * 24 * 7,
     });
+  };
+
+  app.post('/api/auth/login', async (req, reply) => {
+    const parsed = LoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: '请输入用户名和密码' });
+    }
+
+    const username = parsed.data.username.trim();
+    const { password } = parsed.data;
+    const rateKey = `${req.ip}:${username.toLowerCase()}`;
+    const limitState = loginLimiter.isBlocked(rateKey);
+    if (limitState.blocked) {
+      reply.header('Retry-After', String(limitState.retryAfterSec));
+      return reply.code(429).send({
+        error: `登录失败次数过多，请在 ${Math.ceil(limitState.retryAfterSec / 60)} 分钟后重试`,
+      });
+    }
+
+    const user = db
+      .prepare(
+        `SELECT id, username, display_name, password_hash, role FROM users WHERE username = ?`,
+      )
+      .get(username) as
+      | {
+          id: string;
+          username: string;
+          display_name: string;
+          password_hash: string;
+          role: UserRole;
+        }
+      | undefined;
+
+    if (!user || !(await verifyPasswordAsync(password, user.password_hash))) {
+      loginLimiter.recordFailure(rateKey);
+      return reply.code(401).send({ error: '用户名或密码错误' });
+    }
+
+    loginLimiter.clear(rateKey);
+    setSessionCookie(reply, user);
 
     return {
       user: {
@@ -116,20 +185,32 @@ export function registerAuthRoutes(app: FastifyInstance, db: AppDb, config: Serv
     }
 
     const user = db
-      .prepare('SELECT password_hash FROM users WHERE id = ?')
-      .get(req.authUser!.sub) as { password_hash: string } | undefined;
+      .prepare('SELECT id, username, display_name, password_hash, role FROM users WHERE id = ?')
+      .get(req.authUser!.sub) as
+      | {
+          id: string;
+          username: string;
+          display_name: string;
+          password_hash: string;
+          role: UserRole;
+        }
+      | undefined;
 
-    if (!user || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
+    if (!user || !(await verifyPasswordAsync(parsed.data.currentPassword, user.password_hash))) {
       return reply.code(400).send({ error: '当前密码不正确' });
     }
 
+    const newHash = await hashPasswordAsync(parsed.data.newPassword);
     db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
-      hashPassword(parsed.data.newPassword),
+      newHash,
       new Date().toISOString(),
       req.authUser!.sub,
     );
 
-    if (req.authUser!.role === 'admin') {
+    // Re-issue cookie with new password version so current session continues while all prior sessions are invalidated
+    setSessionCookie(reply, { ...user, password_hash: newHash });
+
+    if (user.role === 'admin') {
       const initFile = path.join(config.dataDir, '.initial-admin-password');
       fs.rmSync(initFile, { force: true });
     }
@@ -178,6 +259,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: AppDb, config: Serv
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const passwordHash = await hashPasswordAsync(parsed.data.password);
     db.prepare(
       `INSERT INTO users (id, username, display_name, password_hash, role, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -185,7 +267,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: AppDb, config: Serv
       id,
       parsed.data.username,
       parsed.data.displayName,
-      hashPassword(parsed.data.password),
+      passwordHash,
       parsed.data.role,
       now,
       now,

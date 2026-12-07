@@ -9,10 +9,12 @@ import type { AppDb } from '../db/index.js';
 import {
   detectRepoPlatform,
   listRemoteBranches,
-  sanitizeGitUrl,
+  validateGitUrl,
   type GitRepoAuth,
 } from '../services/git.js';
+import type { ReviewWorkerPool } from '../services/worker.js';
 import { decryptSecret, encryptSecret, maskSecret } from '../utils/crypto.js';
+import { sameUrlOrigin } from '../utils/url.js';
 import { createAuthGuards } from './auth-middleware.js';
 
 interface RepoRow {
@@ -90,8 +92,13 @@ function toGitAuth(row: RepoRow, config: ServerConfig): GitRepoAuth {
   };
 }
 
-export function registerRepoRoutes(app: FastifyInstance, db: AppDb, config: ServerConfig): void {
-  const { requireAuth, requireAdmin } = createAuthGuards(config);
+export function registerRepoRoutes(
+  app: FastifyInstance,
+  db: AppDb,
+  config: ServerConfig,
+  worker: ReviewWorkerPool,
+): void {
+  const { requireAuth, requireAdmin } = createAuthGuards(config, db);
 
   app.get('/api/repos', { preHandler: requireAuth }, async (req) => {
     const rows = db
@@ -120,7 +127,12 @@ export function registerRepoRoutes(app: FastifyInstance, db: AppDb, config: Serv
     }
 
     const data = parsed.data;
-    const cleanUrl = sanitizeGitUrl(data.gitUrl);
+    let cleanUrl: string;
+    try {
+      cleanUrl = validateGitUrl(data.gitUrl);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Git 仓库地址无效' });
+    }
     const platform = data.platform || detectRepoPlatform(cleanUrl);
     const exists = db.prepare('SELECT id FROM repositories WHERE name = ?').get(data.name.trim());
     if (exists) {
@@ -175,7 +187,12 @@ export function registerRepoRoutes(app: FastifyInstance, db: AppDb, config: Serv
     }
 
     const data = parsed.data;
-    const cleanUrl = sanitizeGitUrl(data.gitUrl);
+    let cleanUrl: string;
+    try {
+      cleanUrl = validateGitUrl(data.gitUrl);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Git 仓库地址无效' });
+    }
     const platform = data.platform || detectRepoPlatform(cleanUrl);
 
     let encryptedToken = existing.encrypted_token;
@@ -223,6 +240,7 @@ export function registerRepoRoutes(app: FastifyInstance, db: AppDb, config: Serv
     if (!existing) {
       return reply.code(404).send({ error: '仓库不存在' });
     }
+    await worker.cancelAndWaitForRepo(id);
     db.prepare('DELETE FROM repositories WHERE id = ?').run(id);
     const barePath = path.join(config.reposDir, `${id}.git`);
     fs.rmSync(barePath, { recursive: true, force: true });
@@ -236,13 +254,24 @@ export function registerRepoRoutes(app: FastifyInstance, db: AppDb, config: Serv
     }
 
     const data = parsed.data;
-    const cleanUrl = sanitizeGitUrl(data.gitUrl);
+    let cleanUrl: string;
+    try {
+      cleanUrl = validateGitUrl(data.gitUrl);
+    } catch (err) {
+      return reply.code(400).send({ ok: false, error: err instanceof Error ? err.message : 'Git 仓库地址无效' });
+    }
     let token = data.token?.trim() || '';
     if (!token && data.repoId) {
       const existing = db
-        .prepare('SELECT encrypted_token FROM repositories WHERE id = ?')
-        .get(data.repoId) as { encrypted_token: string } | undefined;
-      if (existing) {
+        .prepare('SELECT git_url, encrypted_token FROM repositories WHERE id = ?')
+        .get(data.repoId) as { git_url: string; encrypted_token: string } | undefined;
+      if (existing && existing.encrypted_token) {
+        if (!sameUrlOrigin(cleanUrl, existing.git_url)) {
+          return reply.code(400).send({
+            ok: false,
+            error: '仓库主机地址已变更，为防止凭据泄漏，请重新填写访问令牌后再测试连接',
+          });
+        }
         token = decryptSecret(existing.encrypted_token, config.encryptionKey);
       }
     }

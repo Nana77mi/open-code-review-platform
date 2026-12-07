@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -14,6 +13,7 @@ import {
 } from '@review-platform/shared';
 import type { ServerConfig } from '../config.js';
 import { scrubSecrets } from '../utils/crypto.js';
+import { buildSafeChildEnv, killChildGracefully, spawnSafeProcess } from '../utils/process.js';
 import { runGit } from './git.js';
 import {
   callChatCompletion,
@@ -55,17 +55,67 @@ export interface VerifyReviewResult {
   usage: TokenUsage;
 }
 
-function safeResolveWorktreePath(worktreePath: string, relPath: string): string {
+function parsePositiveLine(raw: unknown, fallback: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.trunc(n));
+}
+
+function validateRepoRelativePath(relPath: string): string {
+  if (relPath.includes('\0')) {
+    throw new Error(`路径包含非法空字节: ${relPath}`);
+  }
   const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const resolved = path.resolve(worktreePath, normalized);
-  const rootWithSep = worktreePath.endsWith(path.sep) ? worktreePath : `${worktreePath}${path.sep}`;
-  if (resolved !== worktreePath && !resolved.startsWith(rootWithSep)) {
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.includes('..') || segments[0] === '.git') {
+    throw new Error(`路径越界或访问受限目录被拒绝: ${relPath}`);
+  }
+  return normalized;
+}
+
+/**
+ * Resolve a path within the review worktree and enforce both lexical and symlink (`realpath`)
+ * containment so malicious symlinks inside an audited repository cannot read host files
+ * (such as `/data/.secrets.json` or `/data/.initial-admin-password`).
+ */
+export function safeResolveWorktreePath(worktreePath: string, relPath: string): string {
+  const normalized = validateRepoRelativePath(relPath);
+  const absRoot = path.resolve(worktreePath);
+  const resolved = path.resolve(absRoot, normalized);
+  const rootWithSep = absRoot.endsWith(path.sep) ? absRoot : `${absRoot}${path.sep}`;
+  if (resolved !== absRoot && !resolved.startsWith(rootWithSep)) {
     throw new Error(`路径越界被拒绝: ${relPath}`);
   }
+
+  const realRoot = fs.realpathSync(absRoot);
+  const realRootWithSep = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+
+  // Walk upward to the closest existing path component and check its realpath
+  let probe = resolved;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  const realProbe = fs.realpathSync(probe);
+  if (realProbe !== realRoot && !realProbe.startsWith(realRootWithSep)) {
+    throw new Error(`符号链接越界被拒绝: ${relPath}`);
+  }
+
+  if (fs.existsSync(resolved)) {
+    const realTarget = fs.realpathSync(resolved);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRootWithSep)) {
+      throw new Error(`符号链接越界被拒绝: ${relPath}`);
+    }
+    return realTarget;
+  }
+
   return resolved;
 }
 
-async function executeReadOnlyTool(
+export async function executeReadOnlyTool(
   toolName: string,
   args: Record<string, unknown>,
   ctx: {
@@ -90,8 +140,9 @@ async function executeReadOnlyTool(
         return `文件过大 (${stat.size} bytes)，请使用 search_code 精准定位。`;
       }
       const lines = fs.readFileSync(fullPath, 'utf8').split(/\r?\n/);
-      const start = Math.max(1, Number(args.start_line || 1));
-      const end = Math.min(lines.length, Math.max(start, Number(args.end_line || start + 140)));
+      const start = parsePositiveLine(args.start_line, 1);
+      const requestedEnd = parsePositiveLine(args.end_line, start + 140);
+      const end = Math.min(lines.length, Math.max(start, requestedEnd));
       const maxSpan = Math.min(end, start + 240);
       const slice = lines
         .slice(start - 1, maxSpan)
@@ -101,7 +152,8 @@ async function executeReadOnlyTool(
     }
 
     if (toolName === 'get_file_at_base') {
-      const relPath = String(args.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const relPath = validateRepoRelativePath(String(args.path || ''));
+      if (!relPath) return '请提供非空文件路径。';
       try {
         const { stdout } = await runGit(['show', `${ctx.mergeBaseSha}:${relPath}`], {
           cwd: ctx.worktreePath,
@@ -109,21 +161,24 @@ async function executeReadOnlyTool(
           timeoutMs: 15_000,
         });
         const lines = stdout.split(/\r?\n/);
-        const start = Math.max(1, Number(args.start_line || 1));
-        const end = Math.min(lines.length, Math.max(start, Number(args.end_line || start + 140)));
+        const start = parsePositiveLine(args.start_line, 1);
+        const requestedEnd = parsePositiveLine(args.end_line, start + 140);
+        const end = Math.min(lines.length, Math.max(start, requestedEnd));
         const maxSpan = Math.min(end, start + 240);
         const slice = lines
           .slice(start - 1, maxSpan)
           .map((line, i) => `${start + i}: ${line}`)
           .join('\n');
         return `基线版本 (${ctx.mergeBaseSha.slice(0, 10)}) ${relPath} (${start}-${maxSpan}/${lines.length}):\n${slice}`;
-      } catch {
+      } catch (err) {
+        if (ctx.signal?.aborted) throw err;
         return `基线版本 ${ctx.mergeBaseSha.slice(0, 10)} 中不存在文件 ${relPath}（属于本次新增文件）。`;
       }
     }
 
     if (toolName === 'get_file_diff') {
-      const relPath = String(args.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const relPath = validateRepoRelativePath(String(args.path || ''));
+      if (!relPath) return '请提供非空文件路径。';
       const { stdout } = await runGit(
         ['diff', '-U5', ctx.mergeBaseSha, ctx.headSha, '--', relPath],
         {
@@ -143,13 +198,16 @@ async function executeReadOnlyTool(
     if (toolName === 'search_code') {
       const query = String(args.query || '').trim();
       if (!query) return '请提供非空 query 参数。';
-      const pathPrefix = typeof args.path_prefix === 'string' && args.path_prefix.trim()
-        ? args.path_prefix.trim()
-        : '';
-      const maxResults = Math.min(60, Math.max(5, Number(args.max_results || 30)));
-      const gitArgs = ['grep', '-n', '-I', '-F', query];
-      if (pathPrefix) {
-        gitArgs.push('--', pathPrefix);
+      const rawPrefix =
+        typeof args.path_prefix === 'string' && args.path_prefix.trim()
+          ? validateRepoRelativePath(args.path_prefix.trim())
+          : '';
+      const rawMax = Number(args.max_results);
+      const maxResults = Number.isFinite(rawMax) ? Math.min(60, Math.max(5, Math.trunc(rawMax))) : 30;
+      // Always precede query with `-e` so queries starting with `-` cannot inject git-grep options
+      const gitArgs = ['grep', '-n', '-I', '-F', '-e', query, '--'];
+      if (rawPrefix) {
+        gitArgs.push(rawPrefix);
       }
       try {
         const { stdout } = await runGit(gitArgs, {
@@ -160,8 +218,13 @@ async function executeReadOnlyTool(
         const lines = stdout.split(/\r?\n/).filter(Boolean);
         const limited = lines.slice(0, maxResults);
         return `搜索 "${query}" 命中 ${lines.length} 条（展示前 ${limited.length} 条）:\n${limited.join('\n')}`;
-      } catch {
-        return `未搜索到匹配 "${query}" 的代码。`;
+      } catch (err) {
+        if (ctx.signal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('(exit 1)')) {
+          return `未搜索到匹配 "${query}" 的代码。`;
+        }
+        return `代码搜索失败: ${msg}`;
       }
     }
 
@@ -169,7 +232,10 @@ async function executeReadOnlyTool(
       const dir = String(args.dir || '');
       const fullDir = safeResolveWorktreePath(ctx.worktreePath, dir);
       if (!fs.existsSync(fullDir)) return `目录不存在: ${dir || '.'}`;
-      const entries = fs.readdirSync(fullDir, { withFileTypes: true }).slice(0, 120);
+      const entries = fs
+        .readdirSync(fullDir, { withFileTypes: true })
+        .filter((e) => e.name !== '.git')
+        .slice(0, 120);
       return entries
         .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
         .join('\n');
@@ -177,6 +243,9 @@ async function executeReadOnlyTool(
 
     return `未知工具: ${toolName}`;
   } catch (err) {
+    if (ctx.signal?.aborted) {
+      throw err instanceof Error ? err : new Error('任务已取消');
+    }
     return `工具执行异常 (${toolName}): ${err instanceof Error ? err.message : String(err)}`;
   }
 }
@@ -450,6 +519,24 @@ function finalizePayload(
   };
 }
 
+const MAX_CONVERSATION_CHARS = 180_000;
+
+function compactOldToolOutputs(messages: ChatMessage[]): void {
+  const calcTotalChars = () =>
+    messages.reduce((sum, m) => sum + (m.content ? m.content.length : 0), 0);
+
+  if (calcTotalChars() <= MAX_CONVERSATION_CHARS) return;
+
+  // Keep system prompt (index 0), initial user prompt (index 1), and the 6 most recent messages intact
+  const protectedTailStart = Math.max(2, messages.length - 6);
+  for (let i = 2; i < protectedTailStart && calcTotalChars() > MAX_CONVERSATION_CHARS; i++) {
+    const msg = messages[i];
+    if (msg.role === 'tool' && msg.content && msg.content.length > 600) {
+      msg.content = `${msg.content.slice(0, 400)}\n... [早期工具输出已折叠以控制上下文长度，原长 ${msg.content.length} 字符]`;
+    }
+  }
+}
+
 async function runBuiltinVerifierAgent(params: VerifyReviewParams): Promise<VerifyReviewResult> {
   const messages: ChatMessage[] = [
     { role: 'system', content: buildVerifierSystemPrompt(params.mode) },
@@ -464,15 +551,17 @@ async function runBuiltinVerifierAgent(params: VerifyReviewParams): Promise<Veri
   };
 
   // Scale max tool rounds based on OCR finding count so large PRs have enough verification budget
-  const maxSteps = Math.min(48, Math.max(18, params.ocrFindings.length * 2 + 12));
+  let effectiveMaxSteps = Math.min(48, Math.max(18, params.ocrFindings.length * 2 + 12));
   let toolSupportEnabled = true;
 
-  for (let step = 1; step <= maxSteps; step++) {
+  for (let step = 1; step <= effectiveMaxSteps; step++) {
     if (params.signal?.aborted) {
       throw new Error('任务已取消');
     }
 
-    const isLastStep = step === maxSteps;
+    compactOldToolOutputs(messages);
+
+    const isLastStep = step === effectiveMaxSteps;
     if (isLastStep) {
       messages.push({
         role: 'user',
@@ -497,10 +586,14 @@ async function runBuiltinVerifierAgent(params: VerifyReviewParams): Promise<Veri
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      // Graceful fallback if an internal OpenAI gateway does not support function calling
+      // Graceful fallback if an internal OpenAI gateway does not support function calling / object tool_choice
       if (toolSupportEnabled && /tools|function|tool_choice|not supported/i.test(msg)) {
         params.onLog('检测到当前模型网关不支持 Function Calling，自动切换为上下文内联核验模式');
         toolSupportEnabled = false;
+        // Grant one extra completion step if fallback happened on the final step
+        if (step >= effectiveMaxSteps) {
+          effectiveMaxSteps += 1;
+        }
         const inlineSnippets = await buildInlineVerificationSnippets(params);
         messages.push({
           role: 'user',
@@ -565,7 +658,7 @@ async function runBuiltinVerifierAgent(params: VerifyReviewParams): Promise<Veri
         const argPreview = Object.entries(parsedArgs)
           .map(([k, v]) => `${k}=${String(v).slice(0, 60)}`)
           .join(', ');
-        params.onLog(`[核验步骤 ${step}/${maxSteps}] ${tc.function.name}(${argPreview})`);
+        params.onLog(`[核验步骤 ${step}/${effectiveMaxSteps}] ${tc.function.name}(${argPreview})`);
 
         const toolOutput = await executeReadOnlyTool(tc.function.name, parsedArgs, {
           worktreePath: params.worktreePath,
@@ -708,39 +801,63 @@ async function runOpencodeCliVerifier(params: VerifyReviewParams): Promise<Verif
       stderr: string;
       code: number;
     }>((resolve, reject) => {
-      const child = spawn(
-        params.config.opencodeBin,
-        ['run', '--agent', 'plan', '--model', `rp-custom/${params.endpoint.model}`, promptText],
-        {
-          cwd: params.worktreePath,
-          env: {
-            ...(process.env as Record<string, string>),
-            HOME: ocHome,
-            USERPROFILE: ocHome,
-            XDG_CONFIG_HOME: path.join(ocHome, '.config'),
-            [apiKeyEnvName]: params.endpoint.apiKey,
-            ...(params.endpoint.allowInsecureTls ? { NODE_TLS_REJECT_UNAUTHORIZED: '0' } : {}),
+      let child;
+      try {
+        // Pass untrusted promptText via stdin (never as a CLI argument) to prevent command injection
+        // and OS argument length limits (Windows 8191-char limit / Linux MAX_ARG_STRLEN).
+        child = spawnSafeProcess(
+          params.config.opencodeBin,
+          [
+            'run',
+            '--agent',
+            'plan',
+            '--model',
+            `rp-custom/${params.endpoint.model}`,
+            '请严格遵循标准输入中的代码审查指令与输出格式要求，在当前仓库只读查证后输出报告与 JSON 结果块。',
+          ],
+          {
+            cwd: params.worktreePath,
+            env: buildSafeChildEnv({
+              HOME: ocHome,
+              USERPROFILE: ocHome,
+              XDG_CONFIG_HOME: path.join(ocHome, '.config'),
+              [apiKeyEnvName]: params.endpoint.apiKey,
+              ...(params.endpoint.allowInsecureTls ? { NODE_TLS_REJECT_UNAUTHORIZED: '0' } : {}),
+            }),
+            stdio: ['pipe', 'pipe', 'pipe'],
           },
-          shell: process.platform === 'win32',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
+        );
+      } catch (err) {
+        reject(new Error(`启动 opencode CLI 失败: ${err instanceof Error ? err.message : String(err)}`));
+        return;
+      }
 
       let out = '';
       let err = '';
+      let timedOut = false;
       const timer = setTimeout(() => {
-        child.kill('SIGTERM');
+        timedOut = true;
+        killChildGracefully(child, 5000);
       }, 30 * 60_000);
 
-      const onAbort = () => child.kill('SIGTERM');
+      const onAbort = () => killChildGracefully(child, 5000);
       params.signal?.addEventListener('abort', onAbort, { once: true });
 
-      child.stdout.on('data', (b: Buffer) => {
-        out += b.toString('utf8');
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if child exits early
       });
-      child.stderr.on('data', (b: Buffer) => {
+      child.stdin?.end(promptText, 'utf8');
+
+      child.stdout?.on('data', (b: Buffer) => {
+        if (out.length < 16 * 1024 * 1024) {
+          out += b.toString('utf8');
+        }
+      });
+      child.stderr?.on('data', (b: Buffer) => {
         const clean = scrubSecrets(b.toString('utf8'), secrets);
-        err += clean;
+        if (err.length < 4 * 1024 * 1024) {
+          err += clean;
+        }
         for (const line of clean.split(/\r?\n/)) {
           const t = line.trim();
           if (t) params.onLog(`[opencode] ${t}`);
@@ -754,6 +871,14 @@ async function runOpencodeCliVerifier(params: VerifyReviewParams): Promise<Verif
       child.on('close', (c) => {
         clearTimeout(timer);
         params.signal?.removeEventListener('abort', onAbort);
+        if (params.signal?.aborted) {
+          reject(new Error('任务已取消'));
+          return;
+        }
+        if (timedOut) {
+          reject(new Error('opencode CLI 执行超时 (30 分钟)'));
+          return;
+        }
         resolve({
           stdout: scrubSecrets(out, secrets),
           stderr: scrubSecrets(err, secrets),
@@ -793,6 +918,9 @@ export async function runStage2Verification(
     try {
       return await runOpencodeCliVerifier(params);
     } catch (err) {
+      if (params.signal?.aborted) {
+        throw err;
+      }
       params.onLog(
         `OpenCode CLI 核验异常 (${err instanceof Error ? err.message : String(err)})，自动降级为内置工具核验 Agent`,
       );

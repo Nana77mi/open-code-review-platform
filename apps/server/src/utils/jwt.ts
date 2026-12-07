@@ -6,6 +6,8 @@ export interface AuthTokenPayload {
   username: string;
   displayName: string;
   role: UserRole;
+  /** Password version fingerprint so password changes invalidate existing sessions. */
+  pv?: string;
   exp: number;
 }
 
@@ -54,11 +56,32 @@ export function verifyJwt(token: string, secret: string): AuthTokenPayload | nul
     return null;
   }
   try {
-    const parsed = JSON.parse(base64UrlDecode(body).toString('utf8')) as AuthTokenPayload;
-    if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
+    const parsedHeader = JSON.parse(base64UrlDecode(header).toString('utf8')) as {
+      alg?: unknown;
+      typ?: unknown;
+    };
+    if (parsedHeader.alg !== 'HS256') {
       return null;
     }
-    return parsed;
+    const parsed = JSON.parse(base64UrlDecode(body).toString('utf8')) as Partial<AuthTokenPayload>;
+    if (
+      typeof parsed.sub !== 'string' ||
+      !parsed.sub ||
+      typeof parsed.username !== 'string' ||
+      (parsed.role !== 'admin' && parsed.role !== 'member') ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+    return {
+      sub: parsed.sub,
+      username: parsed.username,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : parsed.username,
+      role: parsed.role,
+      pv: typeof parsed.pv === 'string' ? parsed.pv : undefined,
+      exp: parsed.exp,
+    };
   } catch {
     return null;
   }

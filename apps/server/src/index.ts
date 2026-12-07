@@ -11,6 +11,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerRepoRoutes } from './routes/repos.js';
 import { registerSettingsRoutes } from './routes/settings.js';
 import { registerTaskRoutes } from './routes/tasks.js';
+import { closeLlmDispatchers } from './services/llm.js';
 import { ReviewWorkerPool } from './services/worker.js';
 
 async function main() {
@@ -27,8 +28,8 @@ async function main() {
 
   await app.register(cookie);
   await app.register(cors, {
-    origin: true,
-    credentials: true,
+    origin: config.corsAllowedOrigins.length > 0 ? config.corsAllowedOrigins : false,
+    credentials: config.corsAllowedOrigins.length > 0,
   });
 
   app.get('/api/health', async () => ({
@@ -37,7 +38,7 @@ async function main() {
   }));
 
   registerAuthRoutes(app, db, config);
-  registerRepoRoutes(app, db, config);
+  registerRepoRoutes(app, db, config, worker);
   registerTaskRoutes(app, db, config, worker);
   registerSettingsRoutes(app, db, config, worker);
   registerAgentRoutes(app, db, config, worker);
@@ -60,11 +61,18 @@ async function main() {
 
   worker.start();
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     app.log.info(`Received ${signal}, shutting down...`);
-    worker.stop();
-    await app.close();
-    db.close();
+    try {
+      await worker.stop();
+      await closeLlmDispatchers();
+      await app.close();
+    } finally {
+      db.close();
+    }
     process.exit(0);
   };
 

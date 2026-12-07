@@ -30,6 +30,7 @@ export function verifyPersonalApiToken(db: AppDb, rawToken: string): AuthTokenPa
       `SELECT
          t.id AS token_id,
          t.expires_at,
+         t.last_used_at,
          u.id AS user_id,
          u.username,
          u.display_name,
@@ -42,6 +43,7 @@ export function verifyPersonalApiToken(db: AppDb, rawToken: string): AuthTokenPa
     | {
         token_id: string;
         expires_at: string | null;
+        last_used_at: string | null;
         user_id: string;
         username: string;
         display_name: string;
@@ -51,23 +53,28 @@ export function verifyPersonalApiToken(db: AppDb, rawToken: string): AuthTokenPa
 
   if (!row) return null;
 
+  const nowMs = Date.now();
   if (row.expires_at) {
     const expMs = Date.parse(row.expires_at);
-    if (!Number.isNaN(expMs) && expMs < Date.now()) {
+    if (!Number.isNaN(expMs) && expMs < nowMs) {
       return null;
     }
   }
 
-  db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(
-    new Date().toISOString(),
-    row.token_id,
-  );
+  // Throttle last_used_at writes (at most once per 60s) to minimize SQLite write lock contention under polling
+  const lastUsedMs = row.last_used_at ? Date.parse(row.last_used_at) : 0;
+  if (!lastUsedMs || Number.isNaN(lastUsedMs) || nowMs - lastUsedMs >= 60_000) {
+    db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(
+      new Date(nowMs).toISOString(),
+      row.token_id,
+    );
+  }
 
   return {
     sub: row.user_id,
     username: row.username,
     displayName: row.display_name,
     role: row.role,
-    exp: row.expires_at ? Math.floor(Date.parse(row.expires_at) / 1000) : Math.floor(Date.now() / 1000) + 3600,
+    exp: row.expires_at ? Math.floor(Date.parse(row.expires_at) / 1000) : Math.floor(nowMs / 1000) + 3600,
   };
 }

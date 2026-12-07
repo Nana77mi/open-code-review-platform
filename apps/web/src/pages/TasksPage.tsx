@@ -275,7 +275,18 @@ export function TasksPage() {
                     </td>
 
                     <td className="py-3.5 px-3 align-top whitespace-nowrap">
-                      <VerdictBadge verdict={task.latestVerdict} />
+                      {task.status === 'failed' || task.status === 'cancelled' ? (
+                        task.latestVerdict && task.latestRoundNo > 1 ? (
+                          <div className="space-y-0.5 opacity-60" title="上一成功轮次结论">
+                            <VerdictBadge verdict={task.latestVerdict} />
+                            <div className="text-[10px] text-slate-400">历史轮次</div>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">-</span>
+                        )
+                      ) : (
+                        <VerdictBadge verdict={task.latestVerdict} />
+                      )}
                     </td>
 
                     <td className="py-3.5 px-3 align-top">
